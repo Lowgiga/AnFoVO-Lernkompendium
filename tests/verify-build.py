@@ -727,12 +727,30 @@ class _ContactAnchorParser(HTMLParser):
 
     @staticmethod
     def _resolve_inherited_text_color(value, inherited):
-        """Resolve an inherited text-color declaration against its parent."""
+        """Resolve an inherited `color` declaration against its parent."""
         if value is None:
             return inherited
         keyword = value.strip().lower()
         if keyword in {"inherit", "unset"}:
             return inherited
+        if keyword == "currentcolor":
+            # `color: currentColor` computes to the inherited color.
+            return inherited
+        if keyword in {"initial", "revert", "revert-layer"}:
+            return None
+        return value
+
+    @staticmethod
+    def _resolve_inherited_text_fill(value, inherited, current_color):
+        """Resolve a `-webkit-text-fill-color` declaration."""
+        if value is None:
+            return inherited
+        keyword = value.strip().lower()
+        if keyword in {"inherit", "unset"}:
+            return inherited
+        if keyword == "currentcolor":
+            # `currentColor` resolves to the element's computed `color`.
+            return current_color
         if keyword in {"initial", "revert", "revert-layer"}:
             return None
         return value
@@ -745,8 +763,8 @@ class _ContactAnchorParser(HTMLParser):
             color = self._resolve_inherited_text_color(
                 context["color"], color
             )
-            text_fill = self._resolve_inherited_text_color(
-                context["text_fill"], text_fill
+            text_fill = self._resolve_inherited_text_fill(
+                context["text_fill"], text_fill, color
             )
         return color, text_fill
 
@@ -775,9 +793,11 @@ class _ContactAnchorParser(HTMLParser):
         style = self._attribute(attrs, "style") or ""
         hidden_attribute = self._has_attribute(attrs, "hidden")
         hidden = self._hides_content(attrs, include_visibility=False)
+        has_popover = self._has_attribute(attrs, "popover")
+        closed_popover = has_popover and not self._has_attribute(attrs, "open")
         if tag == "dialog" and not self._has_attribute(attrs, "open"):
             hidden = True
-        if self._has_attribute(attrs, "popover"):
+        if has_popover:
             hidden = True
         nonrendered = tag in self.NON_RENDERED_TAGS
 
@@ -785,7 +805,12 @@ class _ContactAnchorParser(HTMLParser):
         effective_visibility = effective_style.get("visibility", "").strip().lower()
         visibility_hidden = effective_visibility in {"hidden", "collapse"}
         visibility_visible = effective_visibility == "visible"
-        layout_hidden = hidden_attribute or style_removes_box(style)
+        # A closed popover is display:none, so it removes its descendants from
+        # the layout as well. Paint suppression alone (for example opacity:0)
+        # keeps the box and therefore its line breaks.
+        layout_hidden = (
+            hidden_attribute or closed_popover or style_removes_box(style)
+        )
         closed_details = tag == "details" and not self._has_attribute(
             attrs, "open"
         )
@@ -1979,7 +2004,9 @@ def strip_markdown_code_and_comments(markdown):
     lines = []
     fence = None
     raw_text_tag = None
+    raw_text_container = None
     raw_block_until_blank = False
+    raw_block_container = None
     processing_instruction = None
     comment_until_close = None
     previous_blank = True
@@ -2015,17 +2042,34 @@ def strip_markdown_code_and_comments(markdown):
                 in_table = False
                 continue
         if raw_text_tag:
-            if re.search(
-                rf"</{raw_text_tag}[ \t]*>", line, flags=re.IGNORECASE
-            ):
+            raw_parsed = parse_markdown_container(line)
+            if markdown_container_exits(raw_parsed, raw_text_container):
+                # The raw-text block ends with its opening Markdown container.
+                # The current line must be processed again outside the block.
                 raw_text_tag = None
-                previous_blank = True
-            continue
+                raw_text_container = None
+            else:
+                if re.search(
+                    rf"</{raw_text_tag}[ \t]*>", line, flags=re.IGNORECASE
+                ):
+                    raw_text_tag = None
+                    raw_text_container = None
+                    previous_blank = True
+                continue
         if raw_block_until_blank:
-            if not line.strip():
+            raw_parsed = parse_markdown_container(line)
+            if markdown_container_exits(raw_parsed, raw_block_container):
+                # The raw HTML block ends with its opening Markdown container.
+                # The current line must be processed again outside the block.
                 raw_block_until_blank = False
+                raw_block_container = None
+            elif not line.strip():
+                raw_block_until_blank = False
+                raw_block_container = None
                 previous_blank = True
-            continue
+                continue
+            else:
+                continue
         if comment_until_close:
             comment_parsed = parse_markdown_container(line)
             if markdown_container_exits(comment_parsed, comment_until_close):
@@ -2190,6 +2234,12 @@ def strip_markdown_code_and_comments(markdown):
                     rf"</{tag}[ \t]*>", stripped, flags=re.IGNORECASE
                 ):
                     raw_text_tag = tag
+                    raw_text_container = markdown_container_context(
+                        parsed,
+                        content,
+                        active_list_indent,
+                        active_list_base,
+                    )
                 previous_blank = True
                 paragraph_open = False
                 in_table = False
@@ -2219,6 +2269,12 @@ def strip_markdown_code_and_comments(markdown):
                 or (not paragraph_open and html_tag_only(stripped))
             ):
                 raw_block_until_blank = True
+                raw_block_container = markdown_container_context(
+                    parsed,
+                    content,
+                    active_list_indent,
+                    active_list_base,
+                )
                 previous_blank = True
                 paragraph_open = False
                 in_table = False

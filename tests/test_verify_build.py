@@ -1503,6 +1503,36 @@ class VerifyBuildTests(unittest.TestCase):
                 False,
             ),
             (
+                "current color stays transparent",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" style="color:transparent">'
+                    '<span style="color:currentColor">Vid80gmx@gmail.com</span></a>'
+                ),
+                False,
+            ),
+            (
+                "current color keeps a visible ancestor color",
+                '<a href="mailto:Vid80gmx@gmail.com" style="color:#123456">'
+                '<span style="color:currentColor">Vid80gmx@gmail.com</span></a>',
+                True,
+            ),
+            (
+                "current text fill stays transparent",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" style="color:transparent">'
+                    '<span style="-webkit-text-fill-color:currentColor">'
+                    "Vid80gmx@gmail.com</span></a>"
+                ),
+                False,
+            ),
+            (
+                "current text fill keeps a visible color",
+                '<a href="mailto:Vid80gmx@gmail.com" style="color:#123456">'
+                '<span style="-webkit-text-fill-color:currentColor">'
+                "Vid80gmx@gmail.com</span></a>",
+                True,
+            ),
+            (
                 "descendant text fill override restores the label",
                 '<a href="mailto:Vid80gmx@gmail.com" '
                 'style="-webkit-text-fill-color:transparent">'
@@ -1565,6 +1595,14 @@ class VerifyBuildTests(unittest.TestCase):
                 ),
                 False,
             ),
+            (
+                "break under a closed popover keeps the label together",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com">Vid80gmx@'
+                    '<span popover><br></span>gmail.com</a>'
+                ),
+                True,
+            ),
         )
         for name, replacement, visible in cases:
             with self.subTest(case=name, expected=visible):
@@ -1595,6 +1633,39 @@ class VerifyBuildTests(unittest.TestCase):
             "> <!--\n> " + self.CANONICAL_MARKDOWN_LINK,
             "- item\n\n  <!--\n\n  " + self.CANONICAL_MARKDOWN_LINK,
             "- item\n\n  <!--\n\n  > " + self.CANONICAL_MARKDOWN_LINK,
+        )
+        for context in rejected_contexts:
+            with self.subTest(context=context, expected="hidden"):
+                mutated = original.replace(original_contact, context)
+                self.assertNotEqual(mutated, original)
+                impressum.write_text(mutated, encoding="utf-8")
+                self.assert_impressum_check(False)
+
+    def test_regression_markdown_raw_block_container_boundary(self):
+        impressum = self.root / "IMPRESSUM.md"
+        original = impressum.read_text(encoding="utf-8")
+        original_contact = "**Kontakt:** " + self.CANONICAL_MARKDOWN_LINK
+
+        accepted_contexts = (
+            "> <pre>\n> example\n\n" + self.CANONICAL_MARKDOWN_LINK,
+            "> <div>\n" + self.CANONICAL_MARKDOWN_LINK,
+            "- item\n\n  <pre>\n  example\n\n" + self.CANONICAL_MARKDOWN_LINK,
+            "- item\n\n  <div>\n" + self.CANONICAL_MARKDOWN_LINK,
+        )
+        for context in accepted_contexts:
+            with self.subTest(context=context, expected="visible"):
+                mutated = original.replace(original_contact, context)
+                self.assertNotEqual(mutated, original)
+                impressum.write_text(mutated, encoding="utf-8")
+                self.assert_impressum_check(True)
+
+        rejected_contexts = (
+            "> <pre>\n> " + self.CANONICAL_MARKDOWN_LINK,
+            "> <div>\n> " + self.CANONICAL_MARKDOWN_LINK,
+            "- item\n\n  <pre>\n  " + self.CANONICAL_MARKDOWN_LINK,
+            "- item\n\n  <div>\n  " + self.CANONICAL_MARKDOWN_LINK,
+            "<pre>\n" + self.CANONICAL_MARKDOWN_LINK,
+            "<div>\n" + self.CANONICAL_MARKDOWN_LINK,
         )
         for context in rejected_contexts:
             with self.subTest(context=context, expected="hidden"):
