@@ -721,21 +721,33 @@ class _ContactAnchorParser(HTMLParser):
         if effective.get("display", "").strip().lower() == "none":
             return False
         return not any(
-            context["nonrendered"] or context["display_none"]
+            context["layout_hidden"] or context["nonrendered"]
             for context in self._contexts
         )
+
+    @staticmethod
+    def _resolve_inherited_text_color(value, inherited):
+        """Resolve an inherited text-color declaration against its parent."""
+        if value is None:
+            return inherited
+        keyword = value.strip().lower()
+        if keyword in {"inherit", "unset"}:
+            return inherited
+        if keyword in {"initial", "revert", "revert-layer"}:
+            return None
+        return value
 
     def _effective_text_colors(self):
         """Return the inherited text colors that apply to the current text."""
         color = None
         text_fill = None
-        for context in reversed(self._contexts):
-            if color is None and context["color"] is not None:
-                color = context["color"]
-            if text_fill is None and context["text_fill"] is not None:
-                text_fill = context["text_fill"]
-            if color is not None and text_fill is not None:
-                break
+        for context in self._contexts:
+            color = self._resolve_inherited_text_color(
+                context["color"], color
+            )
+            text_fill = self._resolve_inherited_text_color(
+                context["text_fill"], text_fill
+            )
         return color, text_fill
 
     def _finish_anchor(self):
@@ -761,6 +773,7 @@ class _ContactAnchorParser(HTMLParser):
             self._pop_context("a")
 
         style = self._attribute(attrs, "style") or ""
+        hidden_attribute = self._has_attribute(attrs, "hidden")
         hidden = self._hides_content(attrs, include_visibility=False)
         if tag == "dialog" and not self._has_attribute(attrs, "open"):
             hidden = True
@@ -772,7 +785,7 @@ class _ContactAnchorParser(HTMLParser):
         effective_visibility = effective_style.get("visibility", "").strip().lower()
         visibility_hidden = effective_visibility in {"hidden", "collapse"}
         visibility_visible = effective_visibility == "visible"
-        display_none = effective_style.get("display", "").strip().lower() == "none"
+        layout_hidden = hidden_attribute or style_removes_box(style)
         closed_details = tag == "details" and not self._has_attribute(
             attrs, "open"
         )
@@ -872,7 +885,7 @@ class _ContactAnchorParser(HTMLParser):
                     "closed_details": closed_details,
                     "summary_details_id": summary_details_id,
                     "summary_slot_used": False,
-                    "display_none": display_none,
+                    "layout_hidden": layout_hidden,
                     "color": effective_style.get("color"),
                     "text_fill": effective_style.get("-webkit-text-fill-color"),
                 }

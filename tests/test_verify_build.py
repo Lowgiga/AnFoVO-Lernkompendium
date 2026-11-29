@@ -1478,10 +1478,28 @@ class VerifyBuildTests(unittest.TestCase):
                 False,
             ),
             (
+                "explicitly inherited color stays transparent",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" style="color:transparent">'
+                    '<span style="color:inherit">Vid80gmx@gmail.com</span></a>'
+                ),
+                False,
+            ),
+            (
                 "transparent text fill stays inherited",
                 '<a href="mailto:Vid80gmx@gmail.com" '
                 'style="-webkit-text-fill-color:transparent">'
                 '<span style="color:#123456">Vid80gmx@gmail.com</span></a>',
+                False,
+            ),
+            (
+                "explicitly inherited text fill stays transparent",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" '
+                    'style="-webkit-text-fill-color:transparent">'
+                    '<span style="-webkit-text-fill-color:inherit">'
+                    "Vid80gmx@gmail.com</span></a>"
+                ),
                 False,
             ),
             (
@@ -1530,6 +1548,22 @@ class VerifyBuildTests(unittest.TestCase):
                 '<a href="mailto:Vid80gmx@gmail.com">Vid80gmx@'
                 '<br hidden>gmail.com</a>',
                 True,
+            ),
+            (
+                "break under a hidden ancestor keeps the label together",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com">Vid80gmx@'
+                    '<span hidden><br></span>gmail.com</a>'
+                ),
+                True,
+            ),
+            (
+                "break under an opacity-zero ancestor still splits the label",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com">Vid80gmx@'
+                    '<span style="opacity:0"><br></span>gmail.com</a>'
+                ),
+                False,
             ),
         )
         for name, replacement, visible in cases:
