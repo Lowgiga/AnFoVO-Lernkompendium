@@ -507,11 +507,18 @@ def css_length_is_valid(value):
         return False
     match = re.fullmatch(r"([a-z-]+)\((.*)\)", value, re.DOTALL)
     if match:
-        # A function has to be known and its arguments have to be there.
-        return (
-            match.group(1) in CSS_LENGTH_FUNCTIONS
-            and bool(match.group(2).strip())
-        )
+        name = match.group(1)
+        arguments = match.group(2).strip()
+        if name not in CSS_LENGTH_FUNCTIONS or not arguments:
+            return False
+        if name == "calc":
+            # A resolvable calculation has to produce a length. `calc(1)`
+            # is a number and cannot stand where a length belongs. An
+            # expression the evaluator cannot resolve stays valid CSS.
+            result = css_calc_expression(arguments)
+            if result is not None and not result[1]:
+                return False
+        return True
     number = re.fullmatch(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))([a-z%]*)?", value)
     if not number:
         return False
@@ -870,32 +877,41 @@ def filter_has_zero_opacity(value):
 
 
 def css_length_number(value):
-    """Return the numeric part of a CSS length, or None if it has none."""
+    """Return `(number, unit)` of a CSS length, or None if it has none.
+
+    The unit is kept because geometry can only be compared when both axes
+    resolve against the same reference. A zero length is zero in every
+    unit, so it is reported as a unitless zero.
+    """
     value = (value or "").strip()
     if value.startswith("calc(") and value.endswith(")"):
         result = css_calc_expression(value[5:-1])
-        if result is None:
+        if result is None or not result[1]:
+            # An unresolved expression has no number here, and a number is
+            # not a length.
             return None
-        return result[0]
+        return result
     match = re.fullmatch(
-        r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?:px|%)?",
+        r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))([a-z%]*)",
         value,
+        re.IGNORECASE,
     )
-    if match:
-        try:
-            return float(match.group(1))
-        except ValueError:
-            return None
-    # A zero length is zero in every unit, so a shape or a polygon with a
-    # zero in a relative unit can still be evaluated.
-    zero = re.fullmatch(
-        r"[+-]?(?:0+(?:\.0*)?|\.0+)"
-        r"(em|rem|ex|ch|vw|vh|vmin|vmax|cm|mm|in|pt|pc|q)",
-        value,
-    )
-    if zero:
-        return 0.0
-    return None
+    if not match:
+        return None
+    unit = match.group(2).lower()
+    if unit and unit not in CSS_LENGTH_UNITS:
+        return None
+    try:
+        number = float(match.group(1))
+    except ValueError:
+        return None
+    if number == 0.0:
+        # A zero length is zero in every unit; the unit cannot change it.
+        return 0.0, ""
+    if not unit:
+        # A nonzero number without a unit is not a length.
+        return None
+    return number, unit
 
 
 def split_css_top_level(value, separator=",", keep_empty=False):
@@ -977,32 +993,55 @@ def css_polygon_vertices(arguments):
             # ignores a declaration that separates the coordinates with a
             # comma instead.
             return None
-        numbers = []
+        coordinates = []
         for token in tokens:
-            number = css_length_number(token)
-            if number is None:
+            coordinate = css_length_number(token)
+            if coordinate is None:
                 return None
-            numbers.append(number)
-        vertices.append((numbers[0], numbers[1]))
+            coordinates.append(coordinate)
+        vertices.append((coordinates[0], coordinates[1]))
     return vertices
 
 
+def polygon_axis_units_are_comparable(coordinates):
+    """Return whether one polygon axis resolves against one reference.
+
+    A zero is zero in every unit, so it does not decide the unit of the
+    axis. Percentages resolve against the reference box while lengths stay
+    absolute: an axis that mixes them cannot be evaluated here.
+    """
+    units = {unit for number, unit in coordinates if number != 0.0}
+    return len(units) <= 1
+
+
 def polygon_path_is_degenerate(arguments):
-    """Return whether a polygon path encloses no area at all."""
+    """Return whether a polygon path encloses no area at all.
+
+    A polygon whose coordinates mix percentages and lengths has no area
+    the verifier can determine, so it is not reported as empty.
+    """
     vertices = css_polygon_vertices(arguments)
     if vertices is None:
         return False
     if len(vertices) < 3:
         # Fewer than three vertices cannot enclose an area.
         return True
+    x_coordinates = [vertex[0] for vertex in vertices]
+    y_coordinates = [vertex[1] for vertex in vertices]
+    if not polygon_axis_units_are_comparable(
+        x_coordinates
+    ) or not polygon_axis_units_are_comparable(y_coordinates):
+        return False
     # The signed area of a self-intersecting polygon can cancel out even
     # though the shape covers an area. The sum of the triangle areas shows
     # that such a polygon encloses something.
     area = 0.0
-    first_x, first_y = vertices[0]
+    first_x, first_y = x_coordinates[0][0], y_coordinates[0][0]
     for index in range(1, len(vertices) - 1):
-        second_x, second_y = vertices[index]
-        third_x, third_y = vertices[index + 1]
+        second_x = x_coordinates[index][0]
+        second_y = y_coordinates[index][0]
+        third_x = x_coordinates[index + 1][0]
+        third_y = y_coordinates[index + 1][0]
         area += abs(
             (second_x - first_x) * (third_y - first_y)
             - (third_x - first_x) * (second_y - first_y)
@@ -1017,7 +1056,10 @@ def css_shape_radius(value):
         return None
     if value.lower() in {"closest-side", "farthest-side"}:
         return None
-    return css_length_number(value)
+    coordinate = css_length_number(value)
+    if coordinate is None:
+        return None
+    return coordinate[0]
 
 
 def css_shape_radii(arguments):
