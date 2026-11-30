@@ -384,6 +384,44 @@ CSS_MASK_REPEAT_KEYWORDS = {
 CSS_MASK_REPEAT_DEFAULT = "repeat"
 CSS_MASK_POSITION_DEFAULT = "0% 0%"
 CSS_MASK_SIZE_DEFAULT = "auto"
+CSS_MASK_POSITION_KEYWORDS = {"bottom", "center", "left", "right", "top"}
+CSS_MASK_SIZE_KEYWORDS = {"auto", "contain", "cover"}
+# Keywords of the `mask` shorthand that are neither an image, a position nor
+# a size.
+CSS_MASK_SHORTHAND_KEYWORDS = {
+    "alpha",
+    "border-box",
+    "content-box",
+    "fill-box",
+    "luminance",
+    "match-source",
+    "no-clip",
+    "padding-box",
+    "stroke-box",
+    "view-box",
+}
+# The units of a CSS length. A length in a relative unit is valid CSS even
+# when its numeric value is unknown here.
+CSS_LENGTH_UNITS = {
+    "%",
+    "ch",
+    "cm",
+    "em",
+    "ex",
+    "in",
+    "mm",
+    "pc",
+    "pt",
+    "px",
+    "q",
+    "rem",
+    "vh",
+    "vmax",
+    "vmin",
+    "vw",
+}
+# The functions that may stand for a length.
+CSS_LENGTH_FUNCTIONS = {"calc", "clamp", "env", "max", "min", "var"}
 CSS_GRADIENT_NON_COLOR_KEYWORDS = {
     "at",
     "bottom",
@@ -458,6 +496,62 @@ def css_filter_is_valid(value):
     return True
 
 
+def css_length_is_valid(value):
+    """Return whether a value is a CSS length or percentage.
+
+    The value does not have to be resolvable: a length in a relative unit is
+    valid CSS even when its numeric value is unknown here.
+    """
+    value = (value or "").strip().lower()
+    if not value:
+        return False
+    match = re.fullmatch(r"([a-z-]+)\((.*)\)", value, re.DOTALL)
+    if match:
+        # A function has to be known and its arguments have to be there.
+        return (
+            match.group(1) in CSS_LENGTH_FUNCTIONS
+            and bool(match.group(2).strip())
+        )
+    number = re.fullmatch(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))([a-z%]*)?", value)
+    if not number:
+        return False
+    unit = number.group(2) or ""
+    if not unit:
+        # A number without a unit is only a length when it is zero.
+        return float(number.group(1)) == 0.0
+    return unit in CSS_LENGTH_UNITS
+
+
+def css_polygon_is_valid(arguments):
+    """Return whether the arguments of a polygon are valid CSS.
+
+    Only the syntax decides whether the browser keeps the declaration: a
+    polygon in a relative unit is valid even when its geometry cannot be
+    evaluated here. A vertex needs exactly one pair of coordinates.
+    """
+    arguments = (arguments or "").strip()
+    for fill_rule in ("nonzero", "evenodd"):
+        prefix = fill_rule + ","
+        if arguments.lower().startswith(prefix):
+            arguments = arguments[len(prefix) :].strip()
+            break
+    if arguments.count("(") != arguments.count(")"):
+        return False
+    parts = split_css_top_level(arguments, keep_empty=True)
+    if not parts:
+        return False
+    for part in parts:
+        tokens = css_layer_tokens(part)
+        if len(tokens) != 2:
+            # A vertex needs exactly one pair of coordinates. The browser
+            # ignores a declaration that separates the coordinates with a
+            # comma instead.
+            return False
+        if not all(css_length_is_valid(token) for token in tokens):
+            return False
+    return True
+
+
 def css_clip_path_is_valid(value):
     value = value.strip().lower()
     if value in CSS_WIDE_KEYWORDS or value == "none":
@@ -468,7 +562,7 @@ def css_clip_path_is_valid(value):
     for name, arguments in calls:
         if name not in CSS_CLIP_PATH_FUNCTIONS or not arguments:
             return False
-        if name == "polygon" and css_polygon_vertices(arguments) is None:
+        if name == "polygon" and not css_polygon_is_valid(arguments):
             # The browser ignores a polygon whose vertices are malformed.
             return False
     return True
@@ -558,14 +652,51 @@ def css_mask_shorthand_layers(value):
         ]
         if "/" in rest:
             separator = rest.index("/")
-            if rest[:separator]:
-                position = " ".join(rest[:separator])
-            if rest[separator + 1 :]:
-                size = " ".join(rest[separator + 1 :])
-        elif rest:
-            position = " ".join(rest)
+            position_tokens = rest[:separator]
+            size_tokens = rest[separator + 1 :]
+        else:
+            position_tokens = rest
+            size_tokens = []
+        # Every remaining component has to be valid, otherwise the browser
+        # drops the whole declaration.
+        if not css_mask_position_is_valid(position_tokens):
+            return None
+        if not css_mask_size_is_valid(size_tokens):
+            return None
+        if position_tokens:
+            position = " ".join(position_tokens)
+        if size_tokens:
+            size = " ".join(size_tokens)
         parsed.append((image, operator, repeat, position, size))
     return parsed
+
+
+def css_mask_position_is_valid(tokens):
+    """Return whether the tokens are a valid `mask-position`."""
+    for token in tokens:
+        lowered = token.lower()
+        if (
+            lowered in CSS_MASK_POSITION_KEYWORDS
+            or lowered in CSS_MASK_SHORTHAND_KEYWORDS
+        ):
+            continue
+        if not css_length_is_valid(token):
+            return False
+    return True
+
+
+def css_mask_size_is_valid(tokens):
+    """Return whether the tokens are a valid `mask-size`."""
+    for token in tokens:
+        lowered = token.lower()
+        if (
+            lowered in CSS_MASK_SIZE_KEYWORDS
+            or lowered in CSS_MASK_SHORTHAND_KEYWORDS
+        ):
+            continue
+        if not css_length_is_valid(token):
+            return False
+    return True
 
 
 def css_mask_shorthand_is_valid(value):
@@ -750,12 +881,21 @@ def css_length_number(value):
         r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))(?:px|%)?",
         value,
     )
-    if not match:
-        return None
-    try:
-        return float(match.group(1))
-    except ValueError:
-        return None
+    if match:
+        try:
+            return float(match.group(1))
+        except ValueError:
+            return None
+    # A zero length is zero in every unit, so a shape or a polygon with a
+    # zero in a relative unit can still be evaluated.
+    zero = re.fullmatch(
+        r"[+-]?(?:0+(?:\.0*)?|\.0+)"
+        r"(em|rem|ex|ch|vw|vh|vmin|vmax|cm|mm|in|pt|pc|q)",
+        value,
+    )
+    if zero:
+        return 0.0
+    return None
 
 
 def split_css_top_level(value, separator=",", keep_empty=False):
@@ -1098,29 +1238,31 @@ def style_mask_fully_clips(effective):
     if any(operator not in CSS_MASK_COMPOSITE_OPERATORS for operator in operators):
         return False
     images = []
+    alphas = []
     layer_operators = []
     geometries = []
     for index, layer in enumerate(layers):
         if not layer:
             return False
-        if layer == "none":
-            # A layer without an image is not composited at all.
-            continue
-        images.append(layer)
         # The operator list is shorter than the layer list in some
         # declarations. The browser repeats the list in that case.
         layer_operators.append(operators[index % len(operators)])
+        if layer == "none":
+            # A layer without an image contributes a transparent black image
+            # to the composite. It keeps its place and its operator.
+            alphas.append(0.0)
+            continue
+        images.append(layer)
+        # An unknown alpha stays unknown until the composite resolves it.
+        alphas.append(css_mask_layer_alpha(layer))
         geometries.append(css_mask_layer_geometry(effective, index))
     if not images:
+        # Without any image the declaration does not mask the element.
         return False
     if len(set(geometries)) > 1:
         # The layers cover different areas, so the composite depends on the
         # geometry of every layer. The verifier cannot resolve it.
         return False
-    alphas = []
-    for layer in images:
-        # An unknown alpha stays unknown until the composite resolves it.
-        alphas.append(css_mask_layer_alpha(layer))
     # The layers are listed from the topmost one to the bottommost one. Each
     # layer is composited onto the layers below it with its own operator.
     result = alphas[-1]
@@ -1483,6 +1625,55 @@ class _ContactAnchorParser(HTMLParser):
         "wbr",
     }
     FOREIGN_SELF_CLOSING_ROOTS = {"math", "svg"}
+    # Start tags that make the HTML parser leave the foreign content. The
+    # parser pops the foreign elements and handles the token with the rules
+    # of the HTML document.
+    FOREIGN_BREAKOUT_TAGS = {
+        "b",
+        "big",
+        "blockquote",
+        "body",
+        "br",
+        "center",
+        "code",
+        "dd",
+        "div",
+        "dl",
+        "dt",
+        "em",
+        "embed",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "head",
+        "hr",
+        "i",
+        "img",
+        "li",
+        "listing",
+        "menu",
+        "meta",
+        "nobr",
+        "ol",
+        "p",
+        "pre",
+        "ruby",
+        "s",
+        "small",
+        "span",
+        "strong",
+        "strike",
+        "sub",
+        "sup",
+        "table",
+        "tt",
+        "u",
+        "ul",
+        "var",
+    }
 
     def __init__(
         self,
@@ -1679,6 +1870,25 @@ class _ContactAnchorParser(HTMLParser):
                 self._finish_anchor_if_closed([popped])
             return False
         return False
+
+    def _pop_foreign_contexts(self):
+        """Leave the foreign content the way the HTML parser does.
+
+        The parser pops the foreign elements until it reaches an
+        integration point or an element of the HTML document. The token is
+        then handled with the rules of the HTML document.
+        """
+        popped = []
+        while self._contexts:
+            context = self._contexts[-1]
+            if context["namespace"] == "html":
+                break
+            if context.get("integration"):
+                # An integration point already switches back to HTML.
+                break
+            popped.append(self._contexts.pop())
+        if popped:
+            self._finish_anchor_if_closed(popped)
 
     def _current_namespace(self):
         """Return the namespace of the current node."""
@@ -1879,6 +2089,16 @@ class _ContactAnchorParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
+        parent = self._contexts[-1] if self._contexts else None
+        if (
+            parent is not None
+            and parent["namespace"] != "html"
+            and not parent.get("integration")
+            and tag in self.FOREIGN_BREAKOUT_TAGS
+        ):
+            # The HTML parser leaves the foreign content at these tags and
+            # handles the token with the rules of the HTML document.
+            self._pop_foreign_contexts()
         # The HTML parser closes elements implicitly when a new start tag
         # arrives. The restructuring must not keep the hidden state of a
         # closed element, so the link after an implied end stays visible.
@@ -1910,11 +2130,16 @@ class _ContactAnchorParser(HTMLParser):
         if tag == "dialog" and not open_dialog:
             hidden = True
         effective_style = effective_inline_style(style)
+        display = effective_style.get("display", "").strip().lower()
         # The user agent stylesheet keeps a popover that is not shown at
         # display:none. An author declaration of `display` overrides that
-        # rule, so the popover is then painted and laid out.
+        # rule, so the popover is then painted and laid out. A rollback to
+        # the user agent stylesheet restores the `display:none`.
+        display_rolls_back = display in {"revert", "revert-layer"}
         popover_hidden = (
-            has_popover and not open_dialog and "display" not in effective_style
+            has_popover
+            and not open_dialog
+            and ("display" not in effective_style or display_rolls_back)
         )
         if popover_hidden:
             hidden = True
