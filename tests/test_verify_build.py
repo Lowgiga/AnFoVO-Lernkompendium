@@ -1603,6 +1603,99 @@ class VerifyBuildTests(unittest.TestCase):
                 ),
                 True,
             ),
+            (
+                "break under an open popover keeps the label together",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com">Vid80gmx@'
+                    '<span popover open><br></span>gmail.com</a>'
+                ),
+                True,
+            ),
+            (
+                "break under a visibility-hidden ancestor still splits the label",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com">Vid80gmx@'
+                    '<span style="visibility:hidden"><br></span>gmail.com</a>'
+                ),
+                False,
+            ),
+        )
+        for name, replacement, visible in cases:
+            with self.subTest(case=name, expected=visible):
+                mutated = original.replace(anchor, replacement)
+                self.assertNotEqual(mutated, original)
+                self.write_html_pair(mutated)
+                self.assert_impressum_check(visible)
+
+    def test_regression_html_rollback_and_text_fill_visibility(self):
+        html = self.root / "index.html"
+        original = html.read_text(encoding="utf-8")
+        anchor = '<a href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>'
+        self.assertIn(anchor, original)
+
+        cases = (
+            (
+                "rolled back color stays transparent",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" style="color:transparent">'
+                    '<span style="color:revert">Vid80gmx@gmail.com</span></a>'
+                ),
+                False,
+            ),
+            (
+                "rolled back layer color stays transparent",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" style="color:transparent">'
+                    '<span style="color:revert-layer">Vid80gmx@gmail.com</span></a>'
+                ),
+                False,
+            ),
+            (
+                "rolled back text fill stays transparent",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" '
+                    'style="-webkit-text-fill-color:transparent">'
+                    '<span style="-webkit-text-fill-color:revert">'
+                    "Vid80gmx@gmail.com</span></a>"
+                ),
+                False,
+            ),
+            (
+                "inherited current text fill resolves at the text element",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" '
+                    'style="color:transparent;-webkit-text-fill-color:currentColor">'
+                    '<span style="color:black">Vid80gmx@gmail.com</span></a>'
+                ),
+                True,
+            ),
+            (
+                "inherited current text fill without override stays transparent",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" '
+                    'style="color:transparent;-webkit-text-fill-color:currentColor">'
+                    "Vid80gmx@gmail.com</a>"
+                ),
+                False,
+            ),
+            (
+                "visible text fill paints over a transparent color",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" '
+                    'style="color:transparent;-webkit-text-fill-color:black">'
+                    "Vid80gmx@gmail.com</a>"
+                ),
+                True,
+            ),
+            (
+                "transparent text fill stays transparent",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" '
+                    'style="color:black;-webkit-text-fill-color:transparent">'
+                    "Vid80gmx@gmail.com</a>"
+                ),
+                False,
+            ),
         )
         for name, replacement, visible in cases:
             with self.subTest(case=name, expected=visible):
@@ -1649,6 +1742,7 @@ class VerifyBuildTests(unittest.TestCase):
         accepted_contexts = (
             "> <pre>\n> example\n\n" + self.CANONICAL_MARKDOWN_LINK,
             "> <div>\n" + self.CANONICAL_MARKDOWN_LINK,
+            "> <div>\n>\n> " + self.CANONICAL_MARKDOWN_LINK,
             "- item\n\n  <pre>\n  example\n\n" + self.CANONICAL_MARKDOWN_LINK,
             "- item\n\n  <div>\n" + self.CANONICAL_MARKDOWN_LINK,
         )

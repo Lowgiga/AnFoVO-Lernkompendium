@@ -736,12 +736,16 @@ class _ContactAnchorParser(HTMLParser):
         if keyword == "currentcolor":
             # `color: currentColor` computes to the inherited color.
             return inherited
-        if keyword in {"initial", "revert", "revert-layer"}:
+        if keyword in {"revert", "revert-layer"}:
+            # A rollback undoes the element declaration. Without a lower
+            # origin declaration the inherited value applies again.
+            return inherited
+        if keyword == "initial":
             return None
         return value
 
     @staticmethod
-    def _resolve_inherited_text_fill(value, inherited, current_color):
+    def _resolve_inherited_text_fill(value, inherited):
         """Resolve a `-webkit-text-fill-color` declaration."""
         if value is None:
             return inherited
@@ -749,9 +753,14 @@ class _ContactAnchorParser(HTMLParser):
         if keyword in {"inherit", "unset"}:
             return inherited
         if keyword == "currentcolor":
-            # `currentColor` resolves to the element's computed `color`.
-            return current_color
-        if keyword in {"initial", "revert", "revert-layer"}:
+            # `currentColor` is inherited as a keyword. It resolves against
+            # the color of the element that carries the text.
+            return "currentcolor"
+        if keyword in {"revert", "revert-layer"}:
+            # A rollback undoes the element declaration. Without a lower
+            # origin declaration the inherited value applies again.
+            return inherited
+        if keyword == "initial":
             return None
         return value
 
@@ -764,7 +773,7 @@ class _ContactAnchorParser(HTMLParser):
                 context["color"], color
             )
             text_fill = self._resolve_inherited_text_fill(
-                context["text_fill"], text_fill, color
+                context["text_fill"], text_fill
             )
         return color, text_fill
 
@@ -794,10 +803,12 @@ class _ContactAnchorParser(HTMLParser):
         hidden_attribute = self._has_attribute(attrs, "hidden")
         hidden = self._hides_content(attrs, include_visibility=False)
         has_popover = self._has_attribute(attrs, "popover")
-        closed_popover = has_popover and not self._has_attribute(attrs, "open")
         if tag == "dialog" and not self._has_attribute(attrs, "open"):
             hidden = True
         if has_popover:
+            # A popover is not shown in the initial state. The `open`
+            # attribute does not show it either; popovers have their own
+            # visibility state.
             hidden = True
         nonrendered = tag in self.NON_RENDERED_TAGS
 
@@ -805,11 +816,11 @@ class _ContactAnchorParser(HTMLParser):
         effective_visibility = effective_style.get("visibility", "").strip().lower()
         visibility_hidden = effective_visibility in {"hidden", "collapse"}
         visibility_visible = effective_visibility == "visible"
-        # A closed popover is display:none, so it removes its descendants from
-        # the layout as well. Paint suppression alone (for example opacity:0)
-        # keeps the box and therefore its line breaks.
+        # A popover that is not shown is display:none, so it removes its
+        # descendants from the layout as well. Paint suppression alone (for
+        # example opacity:0) keeps the box and therefore its line breaks.
         layout_hidden = (
-            hidden_attribute or closed_popover or style_removes_box(style)
+            hidden_attribute or has_popover or style_removes_box(style)
         )
         closed_details = tag == "details" and not self._has_attribute(
             attrs, "open"
@@ -929,7 +940,12 @@ class _ContactAnchorParser(HTMLParser):
         if self._is_hidden_context():
             return
         color, text_fill = self._effective_text_colors()
-        if css_color_is_transparent(color) or css_color_is_transparent(text_fill):
+        if text_fill is not None and text_fill.strip().lower() == "currentcolor":
+            # `currentColor` resolves against the color of the text element.
+            text_fill = color
+        # The text fill color paints the glyphs and overrides `color`.
+        effective_fill = text_fill if text_fill is not None else color
+        if css_color_is_transparent(effective_fill):
             # The glyphs are not painted, so the text is not visible. A
             # descendant with its own visible color is evaluated on its own.
             return
@@ -2063,7 +2079,10 @@ def strip_markdown_code_and_comments(markdown):
                 # The current line must be processed again outside the block.
                 raw_block_until_blank = False
                 raw_block_container = None
-            elif not line.strip():
+            elif not raw_parsed["content"].strip():
+                # A raw HTML block ends at the first blank line. The blankness
+                # is checked after the Markdown container prefixes are removed,
+                # so a quote-only line counts as blank.
                 raw_block_until_blank = False
                 raw_block_container = None
                 previous_blank = True
