@@ -176,7 +176,6 @@ class VerifyBuildTests(unittest.TestCase):
 
         canonical_markdown_link = "[Vid80gmx@gmail.com](mailto:Vid80gmx@gmail.com)"
         accepted_markdown_links = (
-            "[Vid80gmx@gmail.com](<mailto:Vid80gmx@gmail.com>)",
             "[`Vid80gmx@gmail.com`](mailto:Vid80gmx@gmail.com)",
             "[**Vid80gmx@gmail.com**](mailto:Vid80gmx@gmail.com)",
             "[__Vid80gmx@gmail.com__](mailto:Vid80gmx@gmail.com)",
@@ -198,7 +197,6 @@ class VerifyBuildTests(unittest.TestCase):
             "\n\n- ~~~\n  code\n\n" + canonical_markdown_link,
             "\n\n- item\n\n    " + canonical_markdown_link,
             "<span hidden>note</span> " + canonical_markdown_link,
-            "<span>" + canonical_markdown_link + "</span>",
         )
         for accepted_markdown_link in accepted_markdown_links:
             with self.subTest(markdown=accepted_markdown_link):
@@ -208,6 +206,32 @@ class VerifyBuildTests(unittest.TestCase):
                 self.assertNotEqual(equivalent_markdown, original_markdown)
                 impressum.write_text(equivalent_markdown, encoding="utf-8")
                 self.assertEqual(self.run_check(name), (0, None))
+
+        # Round 7: the contract accepts only one top-level literal inline
+        # link. A link title, an angle destination, a nested or reference link
+        # and a link inside a raw HTML element are all rejected. A valid link
+        # after a closed unrelated or hidden element stays accepted.
+        rejected_markdown_links = (
+            '[Vid80gmx@gmail.com](mailto:Vid80gmx@gmail.com "Kontakt")',
+            "[Vid80gmx@gmail.com](<mailto:Vid80gmx@gmail.com>)",
+            "<span>" + canonical_markdown_link + "</span>",
+            '<span style="visibility:hidden">' + canonical_markdown_link + "</span>",
+            "<details><summary>" + canonical_markdown_link + "</summary></details>",
+            "[[Vid80gmx@gmail.com]](mailto:Vid80gmx@gmail.com)",
+            "[Vid80gmx@gmail.com][kontakt]\n\n"
+            "[kontakt]: mailto:Vid80gmx@gmail.com",
+        )
+        for rejected_markdown_link in rejected_markdown_links:
+            with self.subTest(markdown=rejected_markdown_link):
+                equivalent_markdown = original_markdown.replace(
+                    canonical_markdown_link, rejected_markdown_link
+                )
+                self.assertNotEqual(equivalent_markdown, original_markdown)
+                impressum.write_text(equivalent_markdown, encoding="utf-8")
+                status, failure = self.run_check(name)
+                self.assertEqual(status, 1)
+                self.assertIsNotNone(failure)
+        impressum.write_text(original_markdown, encoding="utf-8")
 
         quoted_fence_contact = (
             "> ~~~markdown\n"
@@ -859,22 +883,7 @@ class VerifyBuildTests(unittest.TestCase):
                 "Vid80gmx@gmail.com (mailto:Vid80gmx@gmail.com)\n\n"
                 "[Vid80gmx&#64gmail.com](mailto:Vid80gmx@gmail.com)",
             ),
-            "eight-digit-decimal-entity-hidden contact link": (
-                "[Vid80gmx@gmail.com](mailto:Vid80gmx@gmail.com)",
-                "Vid80gmx@gmail.com (mailto:Vid80gmx@gmail.com)\n\n"
-                "[Vid80gmx&#00000064;gmail.com](mailto:Vid80gmx@gmail.com)",
-            ),
-            "seven-digit-hex-entity-hidden contact link": (
-                "[Vid80gmx@gmail.com](mailto:Vid80gmx@gmail.com)",
-                "Vid80gmx@gmail.com (mailto:Vid80gmx@gmail.com)\n\n"
-                "[Vid80gmx&#x0000040;gmail.com](mailto:Vid80gmx@gmail.com)",
-            ),
-            "overlong-decimal-entity-hidden contact link": (
-                "[Vid80gmx@gmail.com](mailto:Vid80gmx@gmail.com)",
-                "Vid80gmx@gmail.com (mailto:Vid80gmx@gmail.com)\n\n"
-                "[Vid80gmx&#000000064;gmail.com](mailto:Vid80gmx@gmail.com)",
-            ),
-            "overlong-hex-entity-hidden contact link": (
+            "hex-entity-wrong-character contact link": (
                 "[Vid80gmx@gmail.com](mailto:Vid80gmx@gmail.com)",
                 "Vid80gmx@gmail.com (mailto:Vid80gmx@gmail.com)\n\n"
                 "[Vid80gmx&#x000000064;gmail.com](mailto:Vid80gmx@gmail.com)",
@@ -1039,6 +1048,39 @@ class VerifyBuildTests(unittest.TestCase):
                 status, failure = self.run_check(name)
                 self.assertEqual(status, 1)
                 self.assertIsNotNone(failure)
+
+        # Round 7: a browser resolves a numeric character reference with any
+        # number of digits. The label therefore still is the mail address and
+        # the link is accepted. The hexadecimal form with the same leading
+        # zeros resolves to a different character and stays rejected above.
+        accepted_markdown_entities = {
+            "eight-digit decimal entity": (
+                "[Vid80gmx@gmail.com](mailto:Vid80gmx@gmail.com)",
+                "[Vid80gmx&#00000064;gmail.com](mailto:Vid80gmx@gmail.com)",
+            ),
+            "nine-digit decimal entity": (
+                "[Vid80gmx@gmail.com](mailto:Vid80gmx@gmail.com)",
+                "[Vid80gmx&#000000064;gmail.com](mailto:Vid80gmx@gmail.com)",
+            ),
+            "twelve-digit decimal entity": (
+                "[Vid80gmx@gmail.com](mailto:Vid80gmx@gmail.com)",
+                "[Vid80gmx&#000000000064;gmail.com](mailto:Vid80gmx@gmail.com)",
+            ),
+            "eight-digit hexadecimal entity": (
+                "[Vid80gmx@gmail.com](mailto:Vid80gmx@gmail.com)",
+                "[Vid80gmx&#x00000040;gmail.com](mailto:Vid80gmx@gmail.com)",
+            ),
+        }
+        for field, (old, new) in accepted_markdown_entities.items():
+            with self.subTest(document="Markdown", field=field):
+                impressum.write_text(original_markdown, encoding="utf-8")
+                mutated = original_markdown.replace(old, new)
+                self.assertNotEqual(mutated, original_markdown)
+                impressum.write_text(mutated, encoding="utf-8")
+                status, failure = self.run_check(name)
+                self.assertEqual(status, 0)
+                self.assertIsNone(failure)
+        impressum.write_text(original_markdown, encoding="utf-8")
 
     def test_regression_css_alpha_and_inline_declaration_precedence(self):
         html = self.root / "index.html"
@@ -1362,16 +1404,18 @@ class VerifyBuildTests(unittest.TestCase):
         impressum = self.root / "IMPRESSUM.md"
         original_markdown = impressum.read_text(encoding="utf-8")
         original_contact = "**Kontakt:** " + self.CANONICAL_MARKDOWN_LINK
-        visible_markdown = (
+        wrapped_markdown = (
             '<span style="visibility:hidden">'
             '<span style="visibility:visible">'
             + self.CANONICAL_MARKDOWN_LINK
             + "</span></span>"
         )
-        mutated = original_markdown.replace(original_contact, visible_markdown)
+        mutated = original_markdown.replace(original_contact, wrapped_markdown)
         self.assertNotEqual(mutated, original_markdown)
         impressum.write_text(mutated, encoding="utf-8")
-        self.assert_impressum_check(True)
+        # Round 7: the link sits inside a raw HTML element and is therefore
+        # not a top-level Markdown link.
+        self.assert_impressum_check(False)
 
         hidden_markdown = (
             '<span style="visibility:hidden">'
@@ -1393,7 +1437,9 @@ class VerifyBuildTests(unittest.TestCase):
         )
         self.assertNotEqual(mutated, original_markdown)
         impressum.write_text(mutated, encoding="utf-8")
-        self.assert_impressum_check(True)
+        # Round 7: the link sits inside a raw HTML element and is therefore
+        # not a top-level Markdown link.
+        self.assert_impressum_check(False)
 
         second_summary_markdown = (
             "prefix <details><summary>More</summary><summary>"
@@ -1860,6 +1906,127 @@ class VerifyBuildTests(unittest.TestCase):
                 mutated = original.replace(original_contact, context)
                 self.assertNotEqual(mutated, original)
                 impressum.write_text(mutated, encoding="utf-8")
+                self.assert_impressum_check(False)
+    def test_regression_round7_acceptance_matrix(self):
+        """Round 7: the boundaries of the Impressum link contract.
+
+        The contract accepts only one top-level literal inline link, decodes
+        the Markdown label entities with the browser rules, applies the HTML5
+        implied end tags, resolves the foreign content the way a browser does
+        and evaluates the CSS paint, clip and mask properties.
+        """
+        impressum = self.root / "IMPRESSUM.md"
+        original_markdown = impressum.read_text(encoding="utf-8")
+        original_contact = "**Kontakt:** " + self.CANONICAL_MARKDOWN_LINK
+        html = self.root / "index.html"
+        original = html.read_text(encoding="utf-8")
+
+        # A valid link after a closed unrelated or hidden element stays valid.
+        accepted_markdown = (
+            "<span hidden>note</span> " + self.CANONICAL_MARKDOWN_LINK,
+            "<div hidden>note</div>\n\n" + self.CANONICAL_MARKDOWN_LINK,
+        )
+        for context in accepted_markdown:
+            with self.subTest(markdown=context, expected="visible"):
+                mutated = original_markdown.replace(original_contact, context)
+                self.assertNotEqual(mutated, original_markdown)
+                impressum.write_text(mutated, encoding="utf-8")
+                self.assert_impressum_check(True)
+        impressum.write_text(original_markdown, encoding="utf-8")
+
+        # The implied end tags close the element before the link. The link
+        # after the implied end stays visible.
+        accepted_html = (
+            '<p hidden>text<p><a href="mailto:Vid80gmx@gmail.com">'
+            "Vid80gmx@gmail.com</a>",
+            '<ul><li hidden>item<li><a href="mailto:Vid80gmx@gmail.com">'
+            "Vid80gmx@gmail.com</a></ul>",
+            '<h1 hidden>head<h2><a href="mailto:Vid80gmx@gmail.com">'
+            "Vid80gmx@gmail.com</a></h2>",
+            "<table><tr><td hidden>cell<td>"
+            '<a href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>'
+            "</td></tr></table>",
+            # An HTML integration point makes the anchor a native anchor.
+            "<math><mtext><a href=\"mailto:Vid80gmx@gmail.com\">"
+            "Vid80gmx@gmail.com</a></mtext></math>",
+            "<svg><foreignObject><a href=\"mailto:Vid80gmx@gmail.com\">"
+            "Vid80gmx@gmail.com</a></foreignObject></svg>",
+            # A transparent layer above a black layer stays visible with the
+            # `add` and the `exclude` composite.
+            '<a style="mask-image:linear-gradient(transparent,transparent),'
+            'linear-gradient(#000,#000);mask-composite:add" '
+            'href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>',
+            '<a style="mask-image:linear-gradient(transparent,transparent),'
+            'linear-gradient(#000,#000);mask-composite:exclude" '
+            'href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>',
+            # A polygon with an area does not clip the element away.
+            '<a style="clip-path:polygon(0px 0px, 10px 0px, 10px 10px)" '
+            'href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>',
+        )
+        for replacement in accepted_html:
+            with self.subTest(replacement=replacement, expected="visible"):
+                mutated = original.replace(self.CANONICAL_HTML_LINK, replacement)
+                self.assertNotEqual(mutated, original)
+                self.write_html_pair(mutated)
+                self.assert_impressum_check(True)
+
+        rejected_html = (
+            # The link stays inside the element that the implied end tag
+            # closes.
+            '<p hidden><a href="mailto:Vid80gmx@gmail.com">'
+            "Vid80gmx@gmail.com</a></p>",
+            # A table section keeps the table open, so the table keeps its
+            # hidden state.
+            "<table hidden><tbody><tr><td>"
+            '<a href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>'
+            "</td></tr></tbody></table>",
+            "<table hidden><caption>"
+            '<a href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>'
+            "</caption></table>",
+            # A table section without a table in scope is ignored, so the
+            # hidden ancestor stays open.
+            '<div hidden><tbody><a href="mailto:Vid80gmx@gmail.com">'
+            "Vid80gmx@gmail.com</a></tbody></div>",
+            # An anchor in a foreign namespace is not a native anchor.
+            '<math><a href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>'
+            "</math>",
+            '<svg><a href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>'
+            "</svg>",
+            # A self-closing element in foreign content closes the
+            # integration point.
+            '<math><mtext/><a href="mailto:Vid80gmx@gmail.com">'
+            "Vid80gmx@gmail.com</a></math>",
+            '<svg><foreignObject/><a href="mailto:Vid80gmx@gmail.com">'
+            "Vid80gmx@gmail.com</a></svg>",
+            # The implied end tag rules do not apply inside foreign content.
+            "<p><math><section>"
+            '<a href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>'
+            "</section></math>",
+            # A zero-area shape clips the element away.
+            '<a style="clip-path:circle(0px)" href="mailto:Vid80gmx@gmail.com">'
+            "Vid80gmx@gmail.com</a>",
+            '<a style="clip-path:polygon(0px 0px, 0px 0px, 0px 0px)" '
+            'href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>',
+            '<a style="clip-path:polygon(0px, 0px, 0px, 0px, 0px, 0px)" '
+            'href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>',
+            '<a style="clip-path:polygon(nonzero, 0px 0px, 0px 0px, 0px 0px)" '
+            'href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>',
+            '<a style="filter:opacity(calc(0))" href="mailto:Vid80gmx@gmail.com">'
+            "Vid80gmx@gmail.com</a>",
+            # The `subtract` and the `intersect` composite of a transparent
+            # layer above a black layer hide the element.
+            '<a style="mask-image:linear-gradient(transparent,transparent),'
+            'linear-gradient(#000,#000);mask-composite:subtract" '
+            'href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>',
+            '<a style="mask-image:linear-gradient(transparent,transparent),'
+            'linear-gradient(#000,#000);mask-composite:intersect" '
+            'href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>',
+        )
+        for replacement in rejected_html:
+            with self.subTest(replacement=replacement, expected="hidden"):
+                mutated = original.replace(self.CANONICAL_HTML_LINK, replacement)
+                self.assertNotEqual(mutated, original)
+                self.write_html_pair(mutated)
                 self.assert_impressum_check(False)
 
 
