@@ -1703,6 +1703,165 @@ class VerifyBuildTests(unittest.TestCase):
                 impressum.write_text(mutated, encoding="utf-8")
                 self.assert_impressum_check(False)
 
+    def test_regression_html_popover_and_visibility_breaks(self):
+        html = self.root / "index.html"
+        original = html.read_text(encoding="utf-8")
+        anchor = '<a href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>'
+        self.assertIn(anchor, original)
+
+        cases = (
+            (
+                "break under an open popover keeps the label together",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com">Vid80gmx@'
+                    "<span popover open><br></span>gmail.com</a>"
+                ),
+                True,
+            ),
+            (
+                "break under a visibility-hidden ancestor still splits the label",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com">Vid80gmx@'
+                    '<span style="visibility:hidden"><br></span>gmail.com</a>'
+                ),
+                False,
+            ),
+        )
+        for name, replacement, visible in cases:
+            with self.subTest(case=name, expected=visible):
+                mutated = original.replace(anchor, replacement)
+                self.assertNotEqual(mutated, original)
+                self.write_html_pair(mutated)
+                self.assert_impressum_check(visible)
+
+    def test_regression_html_css_rollback_and_current_color(self):
+        html = self.root / "index.html"
+        original = html.read_text(encoding="utf-8")
+        anchor = '<a href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>'
+        self.assertIn(anchor, original)
+
+        cases = (
+            (
+                "rolled back color stays transparent",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" style="color:transparent">'
+                    '<span style="color:revert">Vid80gmx@gmail.com</span></a>'
+                ),
+                False,
+            ),
+            (
+                "rolled back text fill stays transparent",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com"'
+                    ' style="-webkit-text-fill-color:transparent">'
+                    '<span style="-webkit-text-fill-color:revert">'
+                    "Vid80gmx@gmail.com</span></a>"
+                ),
+                False,
+            ),
+            (
+                "inherited current text fill resolves at the text element",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com"'
+                    ' style="color:transparent;-webkit-text-fill-color:currentColor">'
+                    '<span style="color:black">Vid80gmx@gmail.com</span></a>'
+                ),
+                True,
+            ),
+            (
+                "inherited current text fill without an override stays transparent",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com"'
+                    ' style="color:transparent;-webkit-text-fill-color:currentColor">'
+                    "Vid80gmx@gmail.com</a>"
+                ),
+                False,
+            ),
+            (
+                "visible text fill paints over a transparent color",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com"'
+                    ' style="color:transparent;-webkit-text-fill-color:black">'
+                    "Vid80gmx@gmail.com</a>"
+                ),
+                True,
+            ),
+            (
+                "transparent text fill stays transparent",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com"'
+                    ' style="color:black;-webkit-text-fill-color:transparent">'
+                    "Vid80gmx@gmail.com</a>"
+                ),
+                False,
+            ),
+            (
+                "current color under a transparent ancestor stays transparent",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" style="color:transparent">'
+                    '<span style="color:currentColor">Vid80gmx@gmail.com</span></a>'
+                ),
+                False,
+            ),
+            (
+                "current color under a visible ancestor stays visible",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" style="color:#123456">'
+                    '<span style="color:currentColor">Vid80gmx@gmail.com</span></a>'
+                ),
+                True,
+            ),
+            (
+                "current text fill under a transparent color stays transparent",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" style="color:transparent">'
+                    '<span style="-webkit-text-fill-color:currentColor">'
+                    "Vid80gmx@gmail.com</span></a>"
+                ),
+                False,
+            ),
+            (
+                "current text fill under a visible color stays visible",
+                (
+                    '<a href="mailto:Vid80gmx@gmail.com" style="color:#123456">'
+                    '<span style="-webkit-text-fill-color:currentColor">'
+                    "Vid80gmx@gmail.com</span></a>"
+                ),
+                True,
+            ),
+        )
+        for name, replacement, visible in cases:
+            with self.subTest(case=name, expected=visible):
+                mutated = original.replace(anchor, replacement)
+                self.assertNotEqual(mutated, original)
+                self.write_html_pair(mutated)
+                self.assert_impressum_check(visible)
+
+    def test_regression_markdown_raw_block_blank_container_line(self):
+        impressum = self.root / "IMPRESSUM.md"
+        original = impressum.read_text(encoding="utf-8")
+        original_contact = "**Kontakt:** " + self.CANONICAL_MARKDOWN_LINK
+
+        accepted_contexts = (
+            "> <div>\n>\n> " + self.CANONICAL_MARKDOWN_LINK,
+        )
+        for context in accepted_contexts:
+            with self.subTest(context=context, expected="visible"):
+                mutated = original.replace(original_contact, context)
+                self.assertNotEqual(mutated, original)
+                impressum.write_text(mutated, encoding="utf-8")
+                self.assert_impressum_check(True)
+
+        rejected_contexts = (
+            "> <div>\n> " + self.CANONICAL_MARKDOWN_LINK,
+        )
+        for context in rejected_contexts:
+            with self.subTest(context=context, expected="hidden"):
+                mutated = original.replace(original_contact, context)
+                self.assertNotEqual(mutated, original)
+                impressum.write_text(mutated, encoding="utf-8")
+                self.assert_impressum_check(False)
+
 
 if __name__ == "__main__":
     unittest.main()
