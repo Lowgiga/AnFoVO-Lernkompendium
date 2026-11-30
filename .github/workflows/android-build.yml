@@ -149,7 +149,7 @@ jobs:
         run: python tests/verify-build.py --out "${{ runner.temp }}/verify"
 
       - name: Test static build verification
-        run: python -m unittest discover -s tests -p 'test_verify_build.py'
+        run: python -m unittest discover -s tests -p 'test_verify_build*.py'
 
       - name: Run browser tests
         working-directory: tests

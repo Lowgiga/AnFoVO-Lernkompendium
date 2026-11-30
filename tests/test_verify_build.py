@@ -1949,7 +1949,9 @@ class VerifyBuildTests(unittest.TestCase):
             # An HTML integration point makes the anchor a native anchor.
             "<math><mtext><a href=\"mailto:Vid80gmx@gmail.com\">"
             "Vid80gmx@gmail.com</a></mtext></math>",
-            "<svg><foreignObject><a href=\"mailto:Vid80gmx@gmail.com\">"
+            "<svg width=\"200\" height=\"80\">"
+            "<foreignObject width=\"200\" height=\"80\">"
+            "<a href=\"mailto:Vid80gmx@gmail.com\">"
             "Vid80gmx@gmail.com</a></foreignObject></svg>",
             # A transparent layer above a black layer stays visible with the
             # `add` and the `exclude` composite.
@@ -1961,6 +1963,10 @@ class VerifyBuildTests(unittest.TestCase):
             'href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>',
             # A polygon with an area does not clip the element away.
             '<a style="clip-path:polygon(0px 0px, 10px 0px, 10px 10px)" '
+            'href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>',
+            # A polygon with single coordinates is invalid. The browser
+            # drops the declaration, so the element stays visible.
+            '<a style="clip-path:polygon(0px, 0px, 0px, 0px, 0px, 0px)" '
             'href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>',
         )
         for replacement in accepted_html:
@@ -2006,8 +2012,6 @@ class VerifyBuildTests(unittest.TestCase):
             '<a style="clip-path:circle(0px)" href="mailto:Vid80gmx@gmail.com">'
             "Vid80gmx@gmail.com</a>",
             '<a style="clip-path:polygon(0px 0px, 0px 0px, 0px 0px)" '
-            'href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>',
-            '<a style="clip-path:polygon(0px, 0px, 0px, 0px, 0px, 0px)" '
             'href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>',
             '<a style="clip-path:polygon(nonzero, 0px 0px, 0px 0px, 0px 0px)" '
             'href="mailto:Vid80gmx@gmail.com">Vid80gmx@gmail.com</a>',
