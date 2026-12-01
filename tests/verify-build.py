@@ -572,6 +572,13 @@ def css_clip_path_is_valid(value):
         if name == "polygon" and not css_polygon_is_valid(arguments):
             # The browser ignores a polygon whose vertices are malformed.
             return False
+        if name in {"circle", "ellipse"}:
+            # A negative radius is invalid CSS. The browser drops the whole
+            # declaration, so an earlier valid declaration stays in effect.
+            # A radius the verifier cannot resolve stays valid CSS.
+            radii = css_shape_radii(arguments)
+            if radii is not None and any(radius < 0.0 for radius in radii):
+                return False
     return True
 
 
