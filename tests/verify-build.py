@@ -48,33 +48,126 @@ ARCHITECTURE = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8")
 CSS_WIDE_KEYWORDS = {"inherit", "initial", "revert", "revert-layer", "unset"}
 
 
+def css_calc_value(token):
+    """Return the typed numeric value of a token, or None when it has none.
+
+    The value keeps its unit: a length stays a length, so a property can
+    reject a calculation that resolves to the wrong type.
+    """
+    match = re.fullmatch(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))(px|%)?", token)
+    if not match:
+        return None
+    try:
+        number = float(match.group(1))
+    except ValueError:
+        return None
+    return number, match.group(2) or ""
+
+
+def css_calc_operators_are_spaced(expression):
+    """Return whether the `+` and `-` operators have whitespace around them.
+
+    The CSS syntax requires the whitespace around an addition or a
+    subtraction, so `calc(1-1)` is invalid while `calc(1 - 1)` is not.
+    """
+    for match in re.finditer(r"[+\-]", expression):
+        index = match.start()
+        if index == 0:
+            # A leading sign belongs to the number.
+            continue
+        if index == len(expression) - 1:
+            # A trailing operator cannot be evaluated anyway.
+            continue
+        before = expression[index - 1]
+        after = expression[index + 1]
+        if before.isspace() and after.isspace():
+            continue
+        return False
+    return True
+
+
+def css_calc_term(term):
+    """Evaluate one term of a `calc()` expression and keep its type."""
+    factors = re.split(r"([*/])", term)
+    if len(factors) % 2 == 0:
+        # A dangling operator cannot be evaluated.
+        return None
+    value = css_calc_value(factors[0])
+    if value is None:
+        return None
+    for index in range(1, len(factors), 2):
+        operator = factors[index]
+        right = css_calc_value(factors[index + 1])
+        if right is None:
+            return None
+        if operator == "*":
+            if value[1] and right[1]:
+                # Two lengths cannot be multiplied.
+                return None
+            if value[1]:
+                value = (value[0] * right[0], value[1])
+            else:
+                value = (value[0] * right[0], right[1])
+        else:
+            if right[1]:
+                # Only a number can be a divisor.
+                return None
+            if right[0] == 0:
+                return None
+            value = (value[0] / right[0], value[1])
+    return value
+
+
+def css_calc_expression(expression):
+    """Evaluate a `calc()` expression and keep the type of its result.
+
+    Browsers resolve `calc(1px - 1px)` to a zero length, so a clip path or
+    a filter that uses such an expression has the same effect as the plain
+    zero value. A property that only accepts a number rejects the length.
+    """
+    expression = (expression or "").strip()
+    if not expression:
+        return None
+    if not css_calc_operators_are_spaced(expression):
+        # The browser ignores the whole declaration.
+        return None
+    compact = re.sub(r"\s+", "", expression)
+    terms = re.findall(r"[+-]?[^+-]+", compact)
+    if "".join(terms) != compact:
+        return None
+    total = 0.0
+    unit = None
+    for term in terms:
+        value = css_calc_term(term)
+        if value is None:
+            return None
+        if unit is None:
+            unit = value[1]
+        elif unit != value[1]:
+            # A number and a length cannot be added.
+            return None
+        total += value[0]
+    return total, unit or ""
+
+
 def css_opacity_number(value):
     value = value.strip().lower()
     value = re.sub(r"!\s*important\s*$", "", value).strip()
     if value.startswith("calc(") and value.endswith(")"):
-        expression = value[5:-1].replace(" ", "")
-        if re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:%)?", expression):
-            number = expression[:-1] if expression.endswith("%") else expression
-            try:
-                return float(number)
-            except ValueError:
-                return None
-        match = re.fullmatch(
-            r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:%)?)"
-            r"([*/])([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:%)?)",
-            expression,
-        )
-        if match:
-            left = float(match.group(1).rstrip("%"))
-            right = float(match.group(3).rstrip("%"))
-            if match.group(2) == "*":
-                return left * right
-            if right == 0:
-                return None
-            return left / right
-        return None
+        result = css_calc_expression(value[5:-1])
+        if result is None:
+            return None
+        number, unit = result
+        if unit == "px":
+            # A length is not a valid opacity.
+            return None
+        return number
     if value.endswith("%"):
         value = value[:-1].strip()
+        try:
+            return float(value) / 100.0
+        except ValueError:
+            return None
     try:
         return float(value)
     except ValueError:
@@ -86,37 +179,73 @@ def css_opacity_is_fully_transparent(value):
     return number is not None and number <= 0.0
 
 
-def css_color_is_transparent(value):
+def css_alpha_number(value):
+    """Return a CSS alpha component as a number, or None when it has none."""
+    value = (value or "").strip()
+    try:
+        if value.endswith("%"):
+            number = float(value[:-1].strip()) / 100.0
+        else:
+            number = float(value)
+    except ValueError:
+        return None
+    # Alpha values outside the valid range are clamped to it.
+    return min(1.0, max(0.0, number))
+
+
+def css_color_alpha(value):
+    """Return the alpha component of a CSS color, or None when it is unknown."""
     value = re.sub(
         r"!\s*important\s*$", "", (value or "").strip(), flags=re.IGNORECASE
     ).strip().lower()
     if value == "transparent":
-        return True
+        return 0.0
 
     hexadecimal = re.fullmatch(r"#([0-9a-f]{3,8})", value)
     if hexadecimal:
         digits = hexadecimal.group(1)
         if len(digits) == 4:
-            return digits[-1] == "0"
+            # The last nibble carries the alpha value.
+            return int(digits[-1], 16) / 15.0
         if len(digits) == 8:
-            return digits[-2:] == "00"
-        return False
+            return int(digits[-2:], 16) / 255.0
+        return 1.0
 
     functional = re.fullmatch(r"(?:rgba?|hsla?)\((.*)\)", value, re.DOTALL)
-    if not functional:
-        return False
-    components = functional.group(1).strip()
-    if "/" in components:
-        alpha = components.rsplit("/", 1)[1].strip()
-    elif components.count(",") == 3:
-        alpha = components.rsplit(",", 1)[1].strip()
-    else:
-        return False
-    alpha = alpha.removesuffix("%").strip()
-    try:
-        return float(alpha) == 0.0
-    except ValueError:
-        return False
+    if functional:
+        components = functional.group(1).strip()
+        if "/" in components:
+            # The modern space-separated syntax carries the alpha after a
+            # slash: `rgb(0 0 0 / 0)`.
+            return css_alpha_number(components.rsplit("/", 1)[1].strip())
+        if components.count(",") == 3:
+            # The legacy syntax carries the alpha as a fourth component.
+            return css_alpha_number(components.rsplit(",", 1)[1].strip())
+        if components.count(",") in (0, 2):
+            # `rgb(1 2 3)` and `rgb(1, 2, 3)` have no alpha component.
+            return 1.0
+        return None
+
+    modern = re.fullmatch(
+        r"(?:color|hwb|lab|lch|oklab|oklch)\((.*)\)", value, re.DOTALL
+    )
+    if modern:
+        # The CSS Color 4 functions accept an optional alpha component after
+        # a slash: `color(srgb 0 0 0 / 0)`.
+        components = modern.group(1).strip()
+        if "/" not in components:
+            return 1.0
+        return css_alpha_number(components.rsplit("/", 1)[1].strip())
+
+    if value in CSS_NAMED_COLORS:
+        return 1.0
+    return None
+
+
+def css_color_is_transparent(value):
+    """Return whether a CSS color paints nothing at all."""
+    alpha = css_color_alpha(value)
+    return alpha is not None and alpha <= 0.0
 
 
 CSS_NAMED_COLORS = set(
@@ -217,6 +346,101 @@ CSS_CLIP_PATH_FUNCTIONS = {
     "url",
     "var",
 }
+CSS_MASK_IMAGE_FUNCTIONS = {
+    "conic-gradient",
+    "element",
+    "env",
+    "image",
+    "linear-gradient",
+    "radial-gradient",
+    "repeating-conic-gradient",
+    "repeating-linear-gradient",
+    "repeating-radial-gradient",
+    "url",
+    "var",
+}
+CSS_MASK_GRADIENT_FUNCTIONS = {
+    "conic-gradient",
+    "linear-gradient",
+    "radial-gradient",
+    "repeating-conic-gradient",
+    "repeating-linear-gradient",
+    "repeating-radial-gradient",
+}
+CSS_MASK_COMPOSITE_OPERATORS = {
+    "add",
+    "exclude",
+    "intersect",
+    "subtract",
+}
+CSS_MASK_REPEAT_KEYWORDS = {
+    "no-repeat",
+    "repeat",
+    "repeat-x",
+    "repeat-y",
+    "round",
+    "space",
+}
+CSS_MASK_REPEAT_DEFAULT = "repeat"
+CSS_MASK_POSITION_DEFAULT = "0% 0%"
+CSS_MASK_SIZE_DEFAULT = "auto"
+CSS_MASK_POSITION_KEYWORDS = {"bottom", "center", "left", "right", "top"}
+CSS_MASK_SIZE_KEYWORDS = {"auto", "contain", "cover"}
+# Keywords of the `mask` shorthand that are neither an image, a position nor
+# a size.
+CSS_MASK_SHORTHAND_KEYWORDS = {
+    "alpha",
+    "border-box",
+    "content-box",
+    "fill-box",
+    "luminance",
+    "match-source",
+    "no-clip",
+    "padding-box",
+    "stroke-box",
+    "view-box",
+}
+# The units of a CSS length. A length in a relative unit is valid CSS even
+# when its numeric value is unknown here.
+CSS_LENGTH_UNITS = {
+    "%",
+    "ch",
+    "cm",
+    "em",
+    "ex",
+    "in",
+    "mm",
+    "pc",
+    "pt",
+    "px",
+    "q",
+    "rem",
+    "vh",
+    "vmax",
+    "vmin",
+    "vw",
+}
+# The functions that may stand for a length.
+CSS_LENGTH_FUNCTIONS = {"calc", "clamp", "env", "max", "min", "var"}
+CSS_GRADIENT_NON_COLOR_KEYWORDS = {
+    "at",
+    "bottom",
+    "center",
+    "circle",
+    "closest-side",
+    "conic",
+    "corners",
+    "ellipse",
+    "farthest-corner",
+    "farthest-side",
+    "from",
+    "in",
+    "left",
+    "out",
+    "right",
+    "to",
+    "top",
+}
 
 
 def css_function_arguments(value):
@@ -272,6 +496,69 @@ def css_filter_is_valid(value):
     return True
 
 
+def css_length_is_valid(value):
+    """Return whether a value is a CSS length or percentage.
+
+    The value does not have to be resolvable: a length in a relative unit is
+    valid CSS even when its numeric value is unknown here.
+    """
+    value = (value or "").strip().lower()
+    if not value:
+        return False
+    match = re.fullmatch(r"([a-z-]+)\((.*)\)", value, re.DOTALL)
+    if match:
+        name = match.group(1)
+        arguments = match.group(2).strip()
+        if name not in CSS_LENGTH_FUNCTIONS or not arguments:
+            return False
+        if name == "calc":
+            # A resolvable calculation has to produce a length. `calc(1)`
+            # is a number and cannot stand where a length belongs. An
+            # expression the evaluator cannot resolve stays valid CSS.
+            result = css_calc_expression(arguments)
+            if result is not None and not result[1]:
+                return False
+        return True
+    number = re.fullmatch(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))([a-z%]*)?", value)
+    if not number:
+        return False
+    unit = number.group(2) or ""
+    if not unit:
+        # A number without a unit is only a length when it is zero.
+        return float(number.group(1)) == 0.0
+    return unit in CSS_LENGTH_UNITS
+
+
+def css_polygon_is_valid(arguments):
+    """Return whether the arguments of a polygon are valid CSS.
+
+    Only the syntax decides whether the browser keeps the declaration: a
+    polygon in a relative unit is valid even when its geometry cannot be
+    evaluated here. A vertex needs exactly one pair of coordinates.
+    """
+    arguments = (arguments or "").strip()
+    for fill_rule in ("nonzero", "evenodd"):
+        prefix = fill_rule + ","
+        if arguments.lower().startswith(prefix):
+            arguments = arguments[len(prefix) :].strip()
+            break
+    if arguments.count("(") != arguments.count(")"):
+        return False
+    parts = split_css_top_level(arguments, keep_empty=True)
+    if not parts:
+        return False
+    for part in parts:
+        tokens = css_layer_tokens(part)
+        if len(tokens) != 2:
+            # A vertex needs exactly one pair of coordinates. The browser
+            # ignores a declaration that separates the coordinates with a
+            # comma instead.
+            return False
+        if not all(css_length_is_valid(token) for token in tokens):
+            return False
+    return True
+
+
 def css_clip_path_is_valid(value):
     value = value.strip().lower()
     if value in CSS_WIDE_KEYWORDS or value == "none":
@@ -279,9 +566,171 @@ def css_clip_path_is_valid(value):
     calls = css_function_arguments(value)
     if not calls:
         return False
+    for name, arguments in calls:
+        if name not in CSS_CLIP_PATH_FUNCTIONS or not arguments:
+            return False
+        if name == "polygon" and not css_polygon_is_valid(arguments):
+            # The browser ignores a polygon whose vertices are malformed.
+            return False
+        if name in {"circle", "ellipse"}:
+            # A negative radius is invalid CSS. The browser drops the whole
+            # declaration, so an earlier valid declaration stays in effect.
+            # A radius the verifier cannot resolve stays valid CSS.
+            radii = css_shape_radii(arguments)
+            if radii is not None and any(radius < 0.0 for radius in radii):
+                return False
+    return True
+
+
+def css_mask_image_layers_are_valid(layers):
+    """Return whether every `mask-image` layer is a valid image value."""
+    for layer in layers:
+        if not layer:
+            # An empty item makes the whole declaration invalid.
+            return False
+        if layer == "none":
+            # A layer without an image contributes nothing to the mask.
+            continue
+        calls = css_function_arguments(layer)
+        if not calls:
+            return False
+        if not all(
+            name in CSS_MASK_IMAGE_FUNCTIONS and arguments
+            for name, arguments in calls
+        ):
+            return False
+    return True
+
+
+def css_mask_is_valid(value):
+    """Return whether a `mask-image` declaration is valid CSS."""
+    value = value.strip().lower()
+    if value in CSS_WIDE_KEYWORDS or value == "none":
+        return True
+    layers = split_css_top_level(value, keep_empty=True)
+    if not layers:
+        return False
+    return css_mask_image_layers_are_valid(layers)
+
+
+def css_mask_shorthand_layers(value):
+    """Return the layers of a `mask` shorthand, or None when it is invalid.
+
+    Every layer may carry its own composite operator. A layer without one
+    uses `add`, the value the shorthand resets the property to.
+    """
+    layers = split_css_top_level(value, keep_empty=True)
+    if not layers:
+        return None
+    parsed = []
+    for layer in layers:
+        tokens = css_layer_tokens(layer)
+        if not tokens:
+            # An empty item makes the whole declaration invalid.
+            return None
+        image = None
+        operator = "add"
+        repeat = CSS_MASK_REPEAT_DEFAULT
+        position = CSS_MASK_POSITION_DEFAULT
+        size = CSS_MASK_SIZE_DEFAULT
+        for token in tokens:
+            lowered = token.lower()
+            if lowered in CSS_MASK_COMPOSITE_OPERATORS:
+                operator = lowered
+                continue
+            if lowered in CSS_MASK_REPEAT_KEYWORDS:
+                repeat = lowered
+                continue
+            if image is None and (
+                lowered == "none" or css_function_arguments(token)
+            ):
+                image = lowered if lowered == "none" else token
+                continue
+        if image is None:
+            return None
+        if image != "none":
+            calls = css_function_arguments(image)
+            if (
+                not calls
+                or calls[0][0] not in CSS_MASK_IMAGE_FUNCTIONS
+                or not calls[0][1]
+            ):
+                return None
+        # The position and the size follow the image.
+        rest = [
+            token
+            for token in tokens
+            if token != image
+            and token.lower() not in CSS_MASK_COMPOSITE_OPERATORS
+            and token.lower() not in CSS_MASK_REPEAT_KEYWORDS
+        ]
+        if "/" in rest:
+            separator = rest.index("/")
+            position_tokens = rest[:separator]
+            size_tokens = rest[separator + 1 :]
+        else:
+            position_tokens = rest
+            size_tokens = []
+        # Every remaining component has to be valid, otherwise the browser
+        # drops the whole declaration.
+        if not css_mask_position_is_valid(position_tokens):
+            return None
+        if not css_mask_size_is_valid(size_tokens):
+            return None
+        if position_tokens:
+            position = " ".join(position_tokens)
+        if size_tokens:
+            size = " ".join(size_tokens)
+        parsed.append((image, operator, repeat, position, size))
+    return parsed
+
+
+def css_mask_position_is_valid(tokens):
+    """Return whether the tokens are a valid `mask-position`."""
+    for token in tokens:
+        lowered = token.lower()
+        if (
+            lowered in CSS_MASK_POSITION_KEYWORDS
+            or lowered in CSS_MASK_SHORTHAND_KEYWORDS
+        ):
+            continue
+        if not css_length_is_valid(token):
+            return False
+    return True
+
+
+def css_mask_size_is_valid(tokens):
+    """Return whether the tokens are a valid `mask-size`."""
+    for token in tokens:
+        lowered = token.lower()
+        if (
+            lowered in CSS_MASK_SIZE_KEYWORDS
+            or lowered in CSS_MASK_SHORTHAND_KEYWORDS
+        ):
+            continue
+        if not css_length_is_valid(token):
+            return False
+    return True
+
+
+def css_mask_shorthand_is_valid(value):
+    """Return whether a `mask` shorthand declaration is valid CSS."""
+    value = value.strip().lower()
+    if value in CSS_WIDE_KEYWORDS or value == "none":
+        return True
+    return css_mask_shorthand_layers(value) is not None
+
+
+def css_mask_composite_is_valid(value):
+    """Return whether a `mask-composite` declaration is valid CSS."""
+    value = value.strip().lower()
+    if value in CSS_WIDE_KEYWORDS:
+        return True
+    operators = split_css_top_level(value, keep_empty=True)
+    if not operators:
+        return False
     return all(
-        name in CSS_CLIP_PATH_FUNCTIONS and arguments
-        for name, arguments in calls
+        operator in CSS_MASK_COMPOSITE_OPERATORS for operator in operators
     )
 
 
@@ -302,6 +751,24 @@ def css_color_is_valid(value):
         name in CSS_COLOR_FUNCTIONS and arguments
         for name, arguments in calls
     )
+
+
+def css_mask_geometry_is_valid(property_name, value):
+    """Return whether a mask geometry declaration is valid CSS."""
+    value = value.strip().lower()
+    if value in CSS_WIDE_KEYWORDS:
+        return True
+    items = split_css_top_level(value, keep_empty=True)
+    if not items or any(not item for item in items):
+        return False
+    if property_name == "mask-repeat":
+        for item in items:
+            tokens = item.split()
+            if not tokens or any(
+                token not in CSS_MASK_REPEAT_KEYWORDS for token in tokens
+            ):
+                return False
+    return True
 
 
 def css_declaration_is_valid(property_name, value):
@@ -332,6 +799,14 @@ def css_declaration_is_valid(property_name, value):
         return css_filter_is_valid(value)
     if property_name == "clip-path":
         return css_clip_path_is_valid(value)
+    if property_name == "mask":
+        return css_mask_shorthand_is_valid(value)
+    if property_name == "mask-image":
+        return css_mask_is_valid(value)
+    if property_name == "mask-composite":
+        return css_mask_composite_is_valid(value)
+    if property_name in {"mask-size", "mask-position", "mask-repeat"}:
+        return css_mask_geometry_is_valid(property_name, value)
     if property_name in {"color", "-webkit-text-fill-color"}:
         return css_color_is_valid(value)
     return False
@@ -366,6 +841,33 @@ def effective_inline_style(style):
             continue
         declarations = important if is_important else normal
         declarations[property_name] = value
+        if property_name == "mask":
+            # The `mask` shorthand sets the mask image and the composite
+            # operator of every layer and resets the other mask longhands.
+            layers = css_mask_shorthand_layers(value)
+            if layers is None:
+                # A CSS-wide keyword resets every mask longhand.
+                declarations["mask-image"] = "none"
+                declarations["mask-composite"] = "add"
+                declarations["mask-repeat"] = CSS_MASK_REPEAT_DEFAULT
+                declarations["mask-position"] = CSS_MASK_POSITION_DEFAULT
+                declarations["mask-size"] = CSS_MASK_SIZE_DEFAULT
+            else:
+                declarations["mask-image"] = ",".join(
+                    image for image, _, _, _, _ in layers
+                )
+                declarations["mask-composite"] = ",".join(
+                    operator for _, operator, _, _, _ in layers
+                )
+                declarations["mask-repeat"] = ",".join(
+                    repeat for _, _, repeat, _, _ in layers
+                )
+                declarations["mask-position"] = ",".join(
+                    position for _, _, _, position, _ in layers
+                )
+                declarations["mask-size"] = ",".join(
+                    size for _, _, _, _, size in layers
+                )
     effective = dict(normal)
     effective.update(important)
     return effective
@@ -381,27 +883,448 @@ def filter_has_zero_opacity(value):
     return False
 
 
-def clip_path_fully_clips(value):
-    match = re.fullmatch(r"inset\s*\(([^)]*)\)", value.strip(), re.IGNORECASE)
+def css_length_number(value):
+    """Return `(number, unit)` of a CSS length, or None if it has none.
+
+    The unit is kept because geometry can only be compared when both axes
+    resolve against the same reference. A zero length is zero in every
+    unit, so it is reported as a unitless zero.
+    """
+    value = (value or "").strip()
+    if value.startswith("calc(") and value.endswith(")"):
+        result = css_calc_expression(value[5:-1])
+        if result is None or not result[1]:
+            # An unresolved expression has no number here, and a number is
+            # not a length.
+            return None
+        return result
+    match = re.fullmatch(
+        r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))([a-z%]*)",
+        value,
+        re.IGNORECASE,
+    )
     if not match:
+        return None
+    unit = match.group(2).lower()
+    if unit and unit not in CSS_LENGTH_UNITS:
+        return None
+    try:
+        number = float(match.group(1))
+    except ValueError:
+        return None
+    if number == 0.0:
+        # A zero length is zero in every unit; the unit cannot change it.
+        return 0.0, ""
+    if not unit:
+        # A nonzero number without a unit is not a length.
+        return None
+    return number, unit
+
+
+def split_css_top_level(value, separator=",", keep_empty=False):
+    """Split a CSS value on a separator that is not inside parentheses."""
+    parts = []
+    current = []
+    depth = 0
+    quote = None
+    for character in value or "":
+        if quote:
+            current.append(character)
+            if character == quote:
+                quote = None
+            continue
+        if character in "\"'":
+            quote = character
+            current.append(character)
+            continue
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth = max(0, depth - 1)
+        if character == separator and depth == 0:
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(character)
+    parts.append("".join(current))
+    if keep_empty:
+        return [part.strip() for part in parts]
+    return [part.strip() for part in parts if part.strip()]
+
+
+def css_layer_tokens(layer):
+    """Split a CSS layer into whitespace-separated tokens."""
+    tokens = []
+    current = []
+    depth = 0
+    for character in layer or "":
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth = max(0, depth - 1)
+        if character.isspace() and depth == 0:
+            if current:
+                tokens.append("".join(current))
+                current = []
+            continue
+        current.append(character)
+    if current:
+        tokens.append("".join(current))
+    return tokens
+
+
+def css_polygon_vertices(arguments):
+    """Return the vertices of a polygon, or None when the syntax is invalid.
+
+    Every vertex consists of exactly one pair of coordinates. The two
+    coordinates of a vertex are separated by whitespace, the vertices by a
+    comma. A leading fill rule is not a vertex.
+    """
+    arguments = (arguments or "").strip()
+    for fill_rule in ("nonzero", "evenodd"):
+        prefix = fill_rule + ","
+        if arguments.lower().startswith(prefix):
+            arguments = arguments[len(prefix) :].strip()
+            break
+    if "(" in arguments or ")" in arguments:
+        # A nested function cannot be evaluated here.
+        return None
+    parts = split_css_top_level(arguments, keep_empty=True)
+    if not parts:
+        return None
+    vertices = []
+    for part in parts:
+        tokens = part.split()
+        if len(tokens) != 2:
+            # A vertex needs exactly one pair of coordinates. The browser
+            # ignores a declaration that separates the coordinates with a
+            # comma instead.
+            return None
+        coordinates = []
+        for token in tokens:
+            coordinate = css_length_number(token)
+            if coordinate is None:
+                return None
+            coordinates.append(coordinate)
+        vertices.append((coordinates[0], coordinates[1]))
+    return vertices
+
+
+def polygon_axis_units_are_comparable(coordinates):
+    """Return whether one polygon axis resolves against one reference.
+
+    A zero is zero in every unit, so it does not decide the unit of the
+    axis. Percentages resolve against the reference box while lengths stay
+    absolute: an axis that mixes them cannot be evaluated here.
+    """
+    units = {unit for number, unit in coordinates if number != 0.0}
+    return len(units) <= 1
+
+
+def polygon_path_is_degenerate(arguments):
+    """Return whether a polygon path encloses no area at all.
+
+    A polygon whose coordinates mix percentages and lengths has no area
+    the verifier can determine, so it is not reported as empty.
+    """
+    vertices = css_polygon_vertices(arguments)
+    if vertices is None:
         return False
-    parts = [part.strip() for part in match.group(1).split()]
-    if not parts or any(not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)%", part) for part in parts):
+    if len(vertices) < 3:
+        # Fewer than three vertices cannot enclose an area.
+        return True
+    x_coordinates = [vertex[0] for vertex in vertices]
+    y_coordinates = [vertex[1] for vertex in vertices]
+    if not polygon_axis_units_are_comparable(
+        x_coordinates
+    ) or not polygon_axis_units_are_comparable(y_coordinates):
         return False
-    numbers = [float(part[:-1]) for part in parts]
-    if len(numbers) == 1:
-        top = right = bottom = left = numbers[0]
-    elif len(numbers) == 2:
-        top = bottom = numbers[0]
-        right = left = numbers[1]
-    elif len(numbers) == 3:
-        top, right, bottom = numbers
-        left = right
-    elif len(numbers) == 4:
-        top, right, bottom, left = numbers
-    else:
+    # The signed area of a self-intersecting polygon can cancel out even
+    # though the shape covers an area. The sum of the triangle areas shows
+    # that such a polygon encloses something.
+    area = 0.0
+    first_x, first_y = x_coordinates[0][0], y_coordinates[0][0]
+    for index in range(1, len(vertices) - 1):
+        second_x = x_coordinates[index][0]
+        second_y = y_coordinates[index][0]
+        third_x = x_coordinates[index + 1][0]
+        third_y = y_coordinates[index + 1][0]
+        area += abs(
+            (second_x - first_x) * (third_y - first_y)
+            - (third_x - first_x) * (second_y - first_y)
+        ) / 2.0
+    return area < 1e-9
+
+
+def css_shape_radius(value):
+    """Return the radius of a basic shape, or None when it has none."""
+    value = (value or "").strip()
+    if not value:
+        return None
+    if value.lower() in {"closest-side", "farthest-side"}:
+        return None
+    coordinate = css_length_number(value)
+    if coordinate is None:
+        return None
+    return coordinate[0]
+
+
+def css_shape_radii(arguments):
+    """Return the radii of a basic shape, or None when they cannot be read.
+
+    The optional position after the `at` keyword is not a radius.
+    """
+    arguments = (arguments or "").strip()
+    position = re.search(r"\bat\b", arguments)
+    if position:
+        arguments = arguments[: position.start()].strip()
+    tokens = css_layer_tokens(arguments)
+    if not tokens or len(tokens) > 2:
+        return None
+    radii = []
+    for token in tokens:
+        radius = css_shape_radius(token)
+        if radius is None:
+            return None
+        radii.append(radius)
+    return radii
+
+
+def css_function_call_arguments(value, name):
+    """Return the balanced arguments of a function call, or None."""
+    match = re.match(rf"\s*{re.escape(name)}\s*\(", value or "")
+    if not match:
+        return None
+    depth = 0
+    quote = None
+    for index in range(match.end() - 1, len(value)):
+        character = value[index]
+        if quote:
+            if character == quote:
+                quote = None
+            continue
+        if character in "\"'":
+            quote = character
+            continue
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth == 0:
+                return value[match.end() : index]
+    return None
+
+
+def clip_path_fully_clips(value):
+    value = (value or "").strip().lower()
+    match = re.fullmatch(r"inset\s*\(([^)]*)\)", value)
+    if match:
+        parts = [part.strip() for part in match.group(1).split()]
+        if not parts or any(not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)%", part) for part in parts):
+            return False
+        numbers = [float(part[:-1]) for part in parts]
+        if len(numbers) == 1:
+            top = right = bottom = left = numbers[0]
+        elif len(numbers) == 2:
+            top = bottom = numbers[0]
+            right = left = numbers[1]
+        elif len(numbers) == 3:
+            top, right, bottom = numbers
+            left = right
+        elif len(numbers) == 4:
+            top, right, bottom, left = numbers
+        else:
+            return False
+        return top + bottom >= 100.0 or left + right >= 100.0
+    arguments = css_function_call_arguments(value, "circle")
+    if arguments is not None:
+        # A circle with a zero radius has no area and clips the element away.
+        radii = css_shape_radii(arguments)
+        if radii is None or len(radii) != 1:
+            return False
+        return radii[0] <= 0.0
+    arguments = css_function_call_arguments(value, "ellipse")
+    if arguments is not None:
+        radii = css_shape_radii(arguments)
+        if radii is None:
+            return False
+        # An ellipse with one zero radius has no area either.
+        return any(radius <= 0.0 for radius in radii)
+    arguments = css_function_call_arguments(value, "polygon")
+    if arguments is not None:
+        # A degenerate polygon encloses no area and clips the element away.
+        return polygon_path_is_degenerate(arguments)
+    return False
+
+
+def css_mask_layer_alpha(layer):
+    """Return the alpha of a mask layer, or None when it cannot be determined."""
+    layer = (layer or "").strip().lower()
+    if layer in {"none", "transparent"}:
+        # A layer without an image contributes nothing to the mask.
+        return 0.0
+    match = re.fullmatch(r"([a-z-]+)\((.*)\)", layer, re.DOTALL)
+    if not match:
+        return None
+    if match.group(1) not in CSS_MASK_GRADIENT_FUNCTIONS:
+        return None
+    alphas = []
+    for part in split_css_top_level(match.group(2)):
+        for token in css_layer_tokens(part):
+            if token in CSS_GRADIENT_NON_COLOR_KEYWORDS:
+                continue
+            alpha = css_color_alpha(token)
+            if alpha is None:
+                if re.fullmatch(
+                    r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:%|deg|grad|rad|turn)?",
+                    token,
+                ):
+                    # A stop position or a gradient angle is not a color.
+                    continue
+                return None
+            alphas.append(alpha)
+    if not alphas:
+        return None
+    if all(alpha <= 0.0 for alpha in alphas):
+        return 0.0
+    if all(alpha >= 1.0 for alpha in alphas):
+        return 1.0
+    return None
+
+
+def css_mask_composite_alpha(operator, source, backdrop):
+    """Composite one mask layer onto the layers below it.
+
+    A result of None means that the coverage cannot be determined. A known
+    zero wins over an unknown input, so an intersection with a transparent
+    layer stays transparent.
+    """
+    if operator == "add":
+        if source == 0.0:
+            return backdrop
+        if backdrop == 0.0:
+            return source
+        if source == 1.0 or backdrop == 1.0:
+            return 1.0
+        return None
+    if operator == "subtract":
+        if source == 0.0 or backdrop == 1.0:
+            return 0.0
+        if backdrop == 0.0:
+            return source
+        if source == 1.0:
+            return None if backdrop is None else 1.0 - backdrop
+        return None
+    if operator == "intersect":
+        if source == 0.0 or backdrop == 0.0:
+            return 0.0
+        if source == 1.0:
+            return backdrop
+        if backdrop == 1.0:
+            return source
+        return None
+    if operator == "exclude":
+        if source == 0.0:
+            return backdrop
+        if backdrop == 0.0:
+            return source
+        if source == 1.0:
+            return None if backdrop is None else 1.0 - backdrop
+        if backdrop == 1.0:
+            return None if source is None else 1.0 - source
+        return None
+    return None
+
+
+def css_mask_layer_geometry(effective, index):
+    """Return the geometry of one mask layer.
+
+    The result is empty when the layer covers the element uniformly.
+    """
+    parts = []
+    for name, default in (
+        ("mask-size", CSS_MASK_SIZE_DEFAULT),
+        ("mask-position", CSS_MASK_POSITION_DEFAULT),
+        ("mask-repeat", CSS_MASK_REPEAT_DEFAULT),
+    ):
+        value = effective.get(name)
+        if value is None:
+            continue
+        items = split_css_top_level(value, keep_empty=True)
+        if not items:
+            continue
+        item = items[index % len(items)].strip().lower()
+        item = " ".join(item.split())
+        if item in CSS_WIDE_KEYWORDS:
+            # A CSS-wide keyword restores the initial value.
+            item = default
+        if item and item != default:
+            parts.append(f"{name}:{item}")
+    return " ".join(parts)
+
+
+def style_mask_fully_clips(effective):
+    """Return whether the composed CSS mask hides the element completely."""
+    image = effective.get("mask-image")
+    if image is None:
         return False
-    return top + bottom >= 100.0 or left + right >= 100.0
+    if image.strip().lower() == "none":
+        # `mask-image: none` does not mask the element at all.
+        return False
+    layers = split_css_top_level(image, keep_empty=True)
+    if not layers:
+        return False
+    operators = effective.get("mask-composite", "add").strip().lower()
+    if operators in CSS_WIDE_KEYWORDS:
+        if operators != "initial":
+            # The inherited value is not known here.
+            return False
+        # The initial value of the property is `add`.
+        operators = "add"
+    operators = split_css_top_level(operators, keep_empty=True)
+    if not operators:
+        operators = ["add"]
+    if any(operator not in CSS_MASK_COMPOSITE_OPERATORS for operator in operators):
+        return False
+    images = []
+    alphas = []
+    layer_operators = []
+    geometries = []
+    for index, layer in enumerate(layers):
+        if not layer:
+            return False
+        # The operator list is shorter than the layer list in some
+        # declarations. The browser repeats the list in that case.
+        layer_operators.append(operators[index % len(operators)])
+        if layer == "none":
+            # A layer without an image contributes a transparent black image
+            # to the composite. It keeps its place and its operator.
+            alphas.append(0.0)
+            continue
+        images.append(layer)
+        # An unknown alpha stays unknown until the composite resolves it.
+        alphas.append(css_mask_layer_alpha(layer))
+        geometries.append(css_mask_layer_geometry(effective, index))
+    if not images:
+        # Without any image the declaration does not mask the element.
+        return False
+    if len(set(geometries)) > 1:
+        # The layers cover different areas, so the composite depends on the
+        # geometry of every layer. The verifier cannot resolve it.
+        return False
+    # The layers are listed from the topmost one to the bottommost one. Each
+    # layer is composited onto the layers below it with its own operator.
+    result = alphas[-1]
+    for index in range(len(alphas) - 2, -1, -1):
+        operator = layer_operators[index]
+        if operator == "initial":
+            operator = "add"
+        result = css_mask_composite_alpha(
+            operator, alphas[index], result
+        )
+        if result is None:
+            return False
+    return result is not None and result <= 0.0
 
 
 def style_removes_box(style):
@@ -425,7 +1348,7 @@ def style_suppresses_paint(style):
         return True
     if "clip-path" in effective and clip_path_fully_clips(effective["clip-path"]):
         return True
-    return False
+    return bool(style_mask_fully_clips(effective))
 
 
 def style_hides_content_except_visibility(style):
@@ -447,6 +1370,20 @@ def style_hides_content(style):
     return style_hides_content_except_visibility(style) or style_visibility_is_hidden(
         style
     )
+
+
+def svg_length_is_zero(value):
+    """Return whether an SVG length attribute is zero or missing."""
+    if value is None:
+        return True
+    value = value.strip().lower()
+    if value.endswith("%"):
+        # A percentage depends on the viewport.
+        return False
+    match = re.fullmatch(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))(px)?", value)
+    if not match:
+        return True
+    return float(match.group(1)) == 0.0
 
 
 def html_first_attribute(tag_text, name):
@@ -528,7 +1465,6 @@ class _ContactAnchorParser(HTMLParser):
         "head",
         "iframe",
         "listing",
-        "math",
         "noembed",
         "noframes",
         "noscript",
@@ -538,12 +1474,139 @@ class _ContactAnchorParser(HTMLParser):
         "script",
         "select",
         "style",
-        "svg",
         "template",
         "textarea",
         "title",
         "xmp",
     }
+    # Elements that switch back to the HTML namespace. Inside them an `a`
+    # element is a real HTMLAnchorElement and not a foreign element.
+    MATHML_TEXT_INTEGRATION_POINTS = {"mi", "mo", "mn", "ms", "mtext"}
+    SVG_HTML_INTEGRATION_POINTS = {"foreignobject", "desc", "title"}
+    # MathML elements whose children are HTML elements.
+    MATHML_HTML_INTEGRATION_ENCODINGS = {"application/xhtml+xml", "text/html"}
+    # Foreign elements that are not painted by the browser.
+    FOREIGN_NON_RENDERED_TAGS = {
+        "math": {"annotation", "annotation-xml"},
+        "svg": {"desc", "title"},
+    }
+    # Start tags that close an open `p` element.
+    P_CLOSING_TAGS = {
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "center",
+        "details",
+        "dialog",
+        "dir",
+        "div",
+        "dl",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "header",
+        "hgroup",
+        "hr",
+        "listing",
+        "main",
+        "menu",
+        "nav",
+        "ol",
+        "p",
+        "plaintext",
+        "pre",
+        "search",
+        "section",
+        "summary",
+        "table",
+        "ul",
+        "xmp",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+    }
+    HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+    # Elements that close an open `li`, `dd` or `dt` element.
+    LIST_ITEM_TAGS = {"li"}
+    DEFINITION_TAGS = {"dd", "dt"}
+    # Elements that are implicitly closed when a table container starts.
+    TABLE_ROW_TAGS = {"td", "th"}
+    TABLE_SECTION_TAGS = {"tbody", "thead", "tfoot"}
+    TABLE_RESET_TAGS = {"caption", "colgroup"}
+    # Elements that stop the search for an element in scope.
+    SCOPE_BOUNDARIES = {
+        "applet",
+        "caption",
+        "html",
+        "marquee",
+        "object",
+        "table",
+        "td",
+        "template",
+        "th",
+    }
+    BUTTON_SCOPE_BOUNDARIES = SCOPE_BOUNDARIES | {"button"}
+    LIST_ITEM_SCOPE_BOUNDARIES = SCOPE_BOUNDARIES | {"ol", "ul"}
+    TABLE_SCOPE_BOUNDARIES = {"html", "table", "template"}
+    # The search for an open definition item stops at these elements. A
+    # nested definition list keeps the item of the outer list open.
+    DEFINITION_SCOPE_BOUNDARIES = SCOPE_BOUNDARIES | {
+        "blockquote",
+        "body",
+        "button",
+        "center",
+        "dir",
+        "dl",
+        "fieldset",
+        "figure",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "listing",
+        "main",
+        "menu",
+        "nav",
+        "ol",
+        "pre",
+        "script",
+        "section",
+        "select",
+        "summary",
+        "tbody",
+        "tfoot",
+        "thead",
+        "tr",
+        "ul",
+        "xmp",
+    }
+    # Elements that are closed by the implied end tag rules.
+    IMPLIED_END_TAGS = {
+        "dd",
+        "dt",
+        "li",
+        "optgroup",
+        "option",
+        "p",
+        "rb",
+        "rp",
+        "rt",
+        "rtc",
+    }
+    # The user agent stylesheet gives links their own color. A rollback to the
+    # lower origin restores that color instead of the inherited parent color.
+    UA_LINK_COLOR = "-webkit-link"
     BLOCK_LEVEL_TAGS = {
         "address",
         "article",
@@ -611,6 +1674,55 @@ class _ContactAnchorParser(HTMLParser):
         "wbr",
     }
     FOREIGN_SELF_CLOSING_ROOTS = {"math", "svg"}
+    # Start tags that make the HTML parser leave the foreign content. The
+    # parser pops the foreign elements and handles the token with the rules
+    # of the HTML document.
+    FOREIGN_BREAKOUT_TAGS = {
+        "b",
+        "big",
+        "blockquote",
+        "body",
+        "br",
+        "center",
+        "code",
+        "dd",
+        "div",
+        "dl",
+        "dt",
+        "em",
+        "embed",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "head",
+        "hr",
+        "i",
+        "img",
+        "li",
+        "listing",
+        "menu",
+        "meta",
+        "nobr",
+        "ol",
+        "p",
+        "pre",
+        "ruby",
+        "s",
+        "small",
+        "span",
+        "strong",
+        "strike",
+        "sub",
+        "sup",
+        "table",
+        "tt",
+        "u",
+        "ul",
+        "var",
+    }
 
     def __init__(
         self,
@@ -663,8 +1775,225 @@ class _ContactAnchorParser(HTMLParser):
             if self._contexts[index]["tag"] == tag:
                 popped = self._contexts[index:]
                 del self._contexts[index:]
+                self._finish_anchor_if_closed(popped)
                 return popped
         return []
+
+    def _finish_anchor_if_closed(self, popped):
+        """Finish the active anchor when its own element was closed."""
+        if not self._anchor:
+            return
+        if any(
+            context["tag"] == "a" and context["namespace"] == "html"
+            for context in popped
+        ):
+            self._finish_anchor()
+
+    def _has_in_scope(self, tag, boundaries):
+        """Return whether an element of that tag is open in the given scope."""
+        for context in reversed(self._contexts):
+            if context["tag"] == tag:
+                return True
+            if context["tag"] in boundaries:
+                return False
+        return False
+
+    def _generate_implied_end_tags(self, excluded=()):
+        """Close the elements that the implied end tag rules close."""
+        while self._contexts:
+            tag = self._contexts[-1]["tag"]
+            if tag not in self.IMPLIED_END_TAGS or tag in excluded:
+                return
+            popped = self._contexts.pop()
+            self._finish_anchor_if_closed([popped])
+
+    def _pop_until(self, tags):
+        """Close the open elements until one of the given tags was closed."""
+        while self._contexts:
+            popped = self._contexts.pop()
+            self._finish_anchor_if_closed([popped])
+            if popped["tag"] in tags:
+                return
+
+    def _has_table_in_scope(self):
+        """Return whether a table element is open in table scope."""
+        for context in reversed(self._contexts):
+            if context["tag"] == "table":
+                return True
+            if context["tag"] in self.TABLE_SCOPE_BOUNDARIES:
+                return False
+        return False
+
+    def _clear_stack_to_table_context(self):
+        """Close the elements above the nearest table context.
+
+        The HTML parser clears the stack back to a table context without
+        closing the table element itself, so the table keeps its state.
+        """
+        for index in range(len(self._contexts) - 1, -1, -1):
+            if self._contexts[index]["tag"] in {"table", "template", "html"}:
+                popped = self._contexts[index + 1 :]
+                del self._contexts[index + 1 :]
+                self._finish_anchor_if_closed(popped)
+                return
+
+    def _find_definition_item(self):
+        """Return the index of the open definition item, or None.
+
+        The search for the previous item stops at a nested definition list
+        and at the other special elements, so an inner item does not close
+        the item of an outer list.
+        """
+        for index in range(len(self._contexts) - 1, -1, -1):
+            tag = self._contexts[index]["tag"]
+            if tag in self.DEFINITION_TAGS:
+                return index
+            if tag in self.DEFINITION_SCOPE_BOUNDARIES:
+                return None
+        return None
+
+    def _close_p_element(self):
+        """Close an open `p` element the way the HTML parser does."""
+        if not self._has_in_scope("p", self.BUTTON_SCOPE_BOUNDARIES):
+            return
+        self._generate_implied_end_tags(excluded={"p"})
+        self._pop_until({"p"})
+
+    def _apply_implied_end_tags(self, tag):
+        """Apply the implied end tag rules for a new start tag.
+
+        Return whether the parser ignores the start tag completely.
+        """
+        if tag in self.P_CLOSING_TAGS:
+            self._close_p_element()
+        if tag in self.HEADING_TAGS:
+            # A heading only closes the heading that is the current node.
+            if self._contexts and self._contexts[-1]["tag"] in self.HEADING_TAGS:
+                popped = self._contexts.pop()
+                self._finish_anchor_if_closed([popped])
+            return False
+        if tag in self.LIST_ITEM_TAGS:
+            if self._has_in_scope("li", self.LIST_ITEM_SCOPE_BOUNDARIES):
+                self._generate_implied_end_tags(excluded={"li"})
+                self._pop_until({"li"})
+            # The parser closes an open paragraph before the item starts.
+            self._close_p_element()
+            return False
+        if tag in self.DEFINITION_TAGS:
+            index = self._find_definition_item()
+            if index is not None:
+                self._generate_implied_end_tags(excluded=self.DEFINITION_TAGS)
+                popped = self._contexts[index:]
+                del self._contexts[index:]
+                self._finish_anchor_if_closed(popped)
+            # The parser closes an open paragraph before the item starts.
+            self._close_p_element()
+            return False
+        if tag in self.TABLE_ROW_TAGS:
+            if self._has_in_scope("td", self.TABLE_SCOPE_BOUNDARIES) or self._has_in_scope(
+                "th", self.TABLE_SCOPE_BOUNDARIES
+            ):
+                self._generate_implied_end_tags()
+                self._pop_until(self.TABLE_ROW_TAGS)
+            return False
+        if tag == "tr":
+            if self._has_in_scope("tr", self.TABLE_SCOPE_BOUNDARIES):
+                self._generate_implied_end_tags()
+                self._pop_until({"tr"})
+            return False
+        if tag in self.TABLE_SECTION_TAGS or tag in self.TABLE_RESET_TAGS:
+            # A table section or reset tag clears the stack back to a table
+            # context. The table element stays open, so it keeps its state.
+            # Without a table in table scope the parser ignores the token.
+            if not self._has_table_in_scope():
+                return True
+            self._clear_stack_to_table_context()
+            return False
+        if tag in {"option", "optgroup"}:
+            # Inside a select only the current option is closed.
+            if self._contexts and self._contexts[-1]["tag"] == "option":
+                popped = self._contexts.pop()
+                self._finish_anchor_if_closed([popped])
+            if tag == "optgroup" and self._contexts and self._contexts[-1]["tag"] == "optgroup":
+                popped = self._contexts.pop()
+                self._finish_anchor_if_closed([popped])
+            return False
+        return False
+
+    def _pop_foreign_contexts(self):
+        """Leave the foreign content the way the HTML parser does.
+
+        The parser pops the foreign elements until it reaches an
+        integration point or an element of the HTML document. The token is
+        then handled with the rules of the HTML document.
+        """
+        popped = []
+        while self._contexts:
+            context = self._contexts[-1]
+            if context["namespace"] == "html":
+                break
+            if context.get("integration"):
+                # An integration point already switches back to HTML.
+                break
+            popped.append(self._contexts.pop())
+        if popped:
+            self._finish_anchor_if_closed(popped)
+
+    def _current_namespace(self):
+        """Return the namespace of the current node."""
+        if not self._contexts:
+            return "html"
+        return self._contexts[-1]["namespace"]
+
+    def _resolve_namespace(self, tag):
+        """Return the namespace that an element belongs to.
+
+        The namespace follows the integration point of the parent element.
+        A token inside foreign content keeps the namespace of its parent
+        until it reaches an integration point, so an `svg` token inside a
+        MathML element stays a MathML element.
+        """
+        parent = self._contexts[-1] if self._contexts else None
+        parent_namespace = parent["namespace"] if parent else "html"
+        parent_integration = parent.get("integration") if parent else None
+        if parent_namespace == "html":
+            # The token is handled like in the HTML document.
+            if tag == "math":
+                return "math"
+            if tag == "svg":
+                return "svg"
+            return "html"
+        if parent_integration == "mathml_text":
+            if tag in {"mglyph", "malignmark"}:
+                return "math"
+            if tag == "svg":
+                return "svg"
+            if tag == "math":
+                return "math"
+            return "html"
+        if parent_integration == "html":
+            if tag == "svg":
+                return "svg"
+            if tag == "math":
+                return "math"
+            return "html"
+        # The parent is foreign content without an integration point, so the
+        # token keeps the namespace of its parent.
+        return parent_namespace
+
+    def _integration_point(self, tag, namespace, attrs):
+        """Return the integration point status of an element."""
+        if namespace == "math":
+            if tag in self.MATHML_TEXT_INTEGRATION_POINTS:
+                return "mathml_text"
+            if tag == "annotation-xml":
+                encoding = (self._attribute(attrs, "encoding") or "").strip().lower()
+                if encoding in self.MATHML_HTML_INTEGRATION_ENCODINGS:
+                    return "html"
+            return None
+        if namespace == "svg" and tag in self.SVG_HTML_INTEGRATION_POINTS:
+            return "html"
+        return None
 
     def _visibility_is_hidden(self, visibility_visible=False):
         hidden = False
@@ -726,9 +2055,16 @@ class _ContactAnchorParser(HTMLParser):
         )
 
     @staticmethod
-    def _resolve_inherited_text_color(value, inherited):
+    def _resolve_inherited_text_color(
+        value, inherited, tag=None, user_agent_link=False
+    ):
         """Resolve an inherited `color` declaration against its parent."""
         if value is None:
+            if user_agent_link:
+                # The user agent stylesheet gives a link its own colour, so a
+                # link without an author colour does not inherit the colour of
+                # its parent.
+                return _ContactAnchorParser.UA_LINK_COLOR
             return inherited
         keyword = value.strip().lower()
         if keyword in {"inherit", "unset"}:
@@ -736,12 +2072,20 @@ class _ContactAnchorParser(HTMLParser):
         if keyword == "currentcolor":
             # `color: currentColor` computes to the inherited color.
             return inherited
-        if keyword in {"initial", "revert", "revert-layer"}:
+        if keyword in {"revert", "revert-layer"}:
+            # A rollback undoes the element declaration. The user agent
+            # stylesheet gives links their own color, so a link restores that
+            # lower-origin color instead of the inherited parent color.
+            if user_agent_link:
+                return _ContactAnchorParser.UA_LINK_COLOR
+            # Without a lower-origin color the inherited value applies again.
+            return inherited
+        if keyword == "initial":
             return None
         return value
 
     @staticmethod
-    def _resolve_inherited_text_fill(value, inherited, current_color):
+    def _resolve_inherited_text_fill(value, inherited):
         """Resolve a `-webkit-text-fill-color` declaration."""
         if value is None:
             return inherited
@@ -749,9 +2093,15 @@ class _ContactAnchorParser(HTMLParser):
         if keyword in {"inherit", "unset"}:
             return inherited
         if keyword == "currentcolor":
-            # `currentColor` resolves to the element's computed `color`.
-            return current_color
-        if keyword in {"initial", "revert", "revert-layer"}:
+            # `currentColor` is inherited as a keyword. It resolves against
+            # the color of the element that carries the text.
+            return "currentcolor"
+        if keyword in {"revert", "revert-layer"}:
+            # A rollback undoes the element declaration. The user agent
+            # stylesheet has no text fill rule, so the inherited value
+            # applies again.
+            return inherited
+        if keyword == "initial":
             return None
         return value
 
@@ -761,10 +2111,13 @@ class _ContactAnchorParser(HTMLParser):
         text_fill = None
         for context in self._contexts:
             color = self._resolve_inherited_text_color(
-                context["color"], color
+                context["color"],
+                color,
+                context["tag"],
+                context.get("user_agent_link", False),
             )
             text_fill = self._resolve_inherited_text_fill(
-                context["text_fill"], text_fill, color
+                context["text_fill"], text_fill
             )
         return color, text_fill
 
@@ -785,7 +2138,32 @@ class _ContactAnchorParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
-        if tag == "a":
+        parent = self._contexts[-1] if self._contexts else None
+        if (
+            parent is not None
+            and parent["namespace"] != "html"
+            and not parent.get("integration")
+            and tag in self.FOREIGN_BREAKOUT_TAGS
+        ):
+            # The HTML parser leaves the foreign content at these tags and
+            # handles the token with the rules of the HTML document.
+            self._pop_foreign_contexts()
+        # The HTML parser closes elements implicitly when a new start tag
+        # arrives. The restructuring must not keep the hidden state of a
+        # closed element, so the link after an implied end stays visible.
+        # The rules apply in the HTML namespace only: inside foreign content
+        # the elements stay open.
+        if self._current_namespace() == "html":
+            if self._apply_implied_end_tags(tag):
+                # The parser ignores a table section tag without a table in
+                # table scope.
+                return
+        namespace = self._resolve_namespace(tag)
+        # An `a` element in a foreign namespace is not an HTML anchor. It
+        # cannot carry the contact link of the rendered document and it does
+        # not close the anchor of the HTML document.
+        foreign_anchor = tag == "a" and namespace != "html"
+        if tag == "a" and not foreign_anchor:
             # Browsers implicitly close an active anchor when another starts.
             self._finish_anchor()
             self._pop_context("a")
@@ -794,27 +2172,55 @@ class _ContactAnchorParser(HTMLParser):
         hidden_attribute = self._has_attribute(attrs, "hidden")
         hidden = self._hides_content(attrs, include_visibility=False)
         has_popover = self._has_attribute(attrs, "popover")
-        closed_popover = has_popover and not self._has_attribute(attrs, "open")
-        if tag == "dialog" and not self._has_attribute(attrs, "open"):
+        has_open = self._has_attribute(attrs, "open")
+        # The user agent stylesheet keeps an open dialog visible even when it
+        # carries the popover attribute.
+        open_dialog = tag == "dialog" and has_open
+        if tag == "dialog" and not open_dialog:
             hidden = True
-        if has_popover:
-            hidden = True
-        nonrendered = tag in self.NON_RENDERED_TAGS
-
         effective_style = effective_inline_style(style)
+        display = effective_style.get("display", "").strip().lower()
+        # The user agent stylesheet keeps a popover that is not shown at
+        # display:none. An author declaration of `display` overrides that
+        # rule, so the popover is then painted and laid out. A rollback to
+        # the user agent stylesheet restores the `display:none`.
+        display_rolls_back = display in {"revert", "revert-layer"}
+        popover_hidden = (
+            has_popover
+            and not open_dialog
+            and ("display" not in effective_style or display_rolls_back)
+        )
+        if popover_hidden:
+            hidden = True
+        parent_context = self._contexts[-1] if self._contexts else None
+        nonrendered = tag in self.NON_RENDERED_TAGS
+        if (
+            namespace in self.FOREIGN_NON_RENDERED_TAGS
+            and tag in self.FOREIGN_NON_RENDERED_TAGS[namespace]
+        ):
+            # Some foreign elements, for example `svg desc`, are not painted.
+            nonrendered = True
+        if namespace == "svg" and tag == "foreignobject":
+            # A foreign object without a size does not paint its children.
+            if svg_length_is_zero(self._attribute(attrs, "width")) or (
+                svg_length_is_zero(self._attribute(attrs, "height"))
+            ):
+                nonrendered = True
+
         effective_visibility = effective_style.get("visibility", "").strip().lower()
         visibility_hidden = effective_visibility in {"hidden", "collapse"}
         visibility_visible = effective_visibility == "visible"
-        # A closed popover is display:none, so it removes its descendants from
-        # the layout as well. Paint suppression alone (for example opacity:0)
-        # keeps the box and therefore its line breaks.
+        # A popover that is not shown is display:none, so it removes its
+        # descendants from the layout as well. Paint suppression alone (for
+        # example opacity:0) keeps the box and therefore its line breaks.
         layout_hidden = (
-            hidden_attribute or closed_popover or style_removes_box(style)
+            hidden_attribute
+            or popover_hidden
+            or style_removes_box(style)
         )
         closed_details = tag == "details" and not self._has_attribute(
             attrs, "open"
         )
-        parent_context = self._contexts[-1] if self._contexts else None
         summary_details_id = None
         if (
             tag == "summary"
@@ -873,9 +2279,9 @@ class _ContactAnchorParser(HTMLParser):
                 target = False
             self.scope_selected = target
 
-        if tag == "a" and hard_renderable:
-            raw_tag = self.get_starttag_text() or ""
-            has_href, raw_href = html_first_attribute(raw_tag, "href")
+        raw_tag = self.get_starttag_text() or ""
+        has_href, raw_href = html_first_attribute(raw_tag, "href")
+        if tag == "a" and hard_renderable and not foreign_anchor:
             self._anchor = {
                 "href": raw_href if has_href else None,
                 "text": [],
@@ -900,6 +2306,8 @@ class _ContactAnchorParser(HTMLParser):
                 {
                     "id": context_id,
                     "tag": tag,
+                    "namespace": namespace,
+                    "integration": self._integration_point(tag, namespace, attrs),
                     "element_id": self._attribute(attrs, "id"),
                     "hidden": hidden,
                     "nonrendered": nonrendered,
@@ -913,13 +2321,24 @@ class _ContactAnchorParser(HTMLParser):
                     "layout_hidden": layout_hidden,
                     "color": effective_style.get("color"),
                     "text_fill": effective_style.get("-webkit-text-fill-color"),
+                    # Only a link with an `href` matches the user agent rule
+                    # that gives links their own color.
+                    "user_agent_link": (
+                        tag == "a" and has_href and namespace == "html"
+                    ),
                 }
             )
 
     def handle_startendtag(self, tag, attrs):
         tag = tag.lower()
+        if self._current_namespace() != "html":
+            # In foreign content every element honors the self-closing slash.
+            self.handle_starttag(tag, attrs)
+            self._pop_context(tag)
+            return
         if tag in self.FOREIGN_SELF_CLOSING_ROOTS:
-            # Foreign-content roots honor the self-closing slash.
+            # A foreign-content root honors the self-closing slash: the
+            # element is created and closed at once.
             return
         # HTML ignores the self-closing slash on non-void elements. Keeping the
         # element open also keeps script/style/template contents inert.
@@ -929,7 +2348,12 @@ class _ContactAnchorParser(HTMLParser):
         if self._is_hidden_context():
             return
         color, text_fill = self._effective_text_colors()
-        if css_color_is_transparent(color) or css_color_is_transparent(text_fill):
+        if text_fill is not None and text_fill.strip().lower() == "currentcolor":
+            # `currentColor` resolves against the color of the text element.
+            text_fill = color
+        # The text fill color paints the glyphs and overrides `color`.
+        effective_fill = text_fill if text_fill is not None else color
+        if css_color_is_transparent(effective_fill):
             # The glyphs are not painted, so the text is not visible. A
             # descendant with its own visible color is evaluated on its own.
             return
@@ -943,8 +2367,7 @@ class _ContactAnchorParser(HTMLParser):
 
     def handle_endtag(self, tag):
         tag = tag.lower()
-        if tag == "a":
-            self._finish_anchor()
+        # A foreign anchor does not end the anchor of the HTML document.
         popped = self._pop_context(tag)
         if self._anchor and popped and popped[0]["visible_block"]:
             self._anchor["text"].append("\n")
@@ -1226,7 +2649,8 @@ def parse_markdown_inline_link(source, closing_bracket):
     if cursor >= block_end:
         return None
 
-    if source[cursor] == "<":
+    angle_destination = source[cursor] == "<"
+    if angle_destination:
         destination_start = cursor + 1
         cursor = source.find(">", destination_start, block_end)
         if cursor < 0 or "\n" in source[destination_start:cursor]:
@@ -1243,12 +2667,15 @@ def parse_markdown_inline_link(source, closing_bracket):
         if cursor == destination_start:
             return None
         destination = source[destination_start:cursor]
+    destination_end = cursor
 
     after_destination = cursor
     while cursor < block_end and source[cursor] in " \t\r\n":
         cursor += 1
     had_whitespace = cursor > after_destination
 
+    has_title = False
+    protected_end = destination_end
     if cursor < block_end and source[cursor] in "\"'(":
         if not had_whitespace:
             return None
@@ -1256,6 +2683,8 @@ def parse_markdown_inline_link(source, closing_bracket):
         if title_end is None:
             return None
         cursor = title_end + 1
+        has_title = True
+        protected_end = cursor
         while cursor < block_end and source[cursor] in " \t\r\n":
             cursor += 1
 
@@ -1264,6 +2693,11 @@ def parse_markdown_inline_link(source, closing_bracket):
     return {
         "destination": destination,
         "end": cursor + 1,
+        "angle_destination": angle_destination,
+        "has_title": has_title,
+        # The destination and the title are not raw HTML.
+        "protected_start": destination_start,
+        "protected_end": protected_end,
     }
 
 
@@ -1281,6 +2715,124 @@ def markdown_label_contains_inline_link(source, start, end):
             return True
         index = closing_bracket + 1
     return False
+
+
+def markdown_link_token_ranges(source):
+    """Return the ranges of the link destinations and titles.
+
+    A destination or a title is not raw HTML, so a tag inside one does not
+    open an HTML element.
+    """
+    ranges = []
+    index = 0
+    while index < len(source):
+        if source[index] != "[" or markdown_is_escaped(source, index):
+            index += 1
+            continue
+        closing_bracket = markdown_closing_bracket(source, index)
+        if closing_bracket is None:
+            index += 1
+            continue
+        link = parse_markdown_inline_link(source, closing_bracket)
+        if link is None:
+            index = closing_bracket + 1
+            continue
+        ranges.append((link["protected_start"], link["protected_end"]))
+        index = link["end"]
+    return ranges
+
+
+def markdown_inline_html_ranges(source):
+    """Return source ranges that are covered by a raw HTML element.
+
+    A raw HTML block is removed from the Markdown source before this runs, so
+    only the inline HTML elements remain here. A link inside one of them is
+    part of the raw markup and not a top-level Markdown link.
+    """
+    code_ranges = markdown_code_span_ranges(source)
+    link_ranges = markdown_link_token_ranges(source)
+    void_tags = {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+    stack = []
+    ranges = []
+    index = 0
+    while index < len(source):
+        start = source.find("<", index)
+        if start < 0:
+            break
+        if markdown_is_escaped(source, start):
+            # An escaped opening angle bracket is literal Markdown text.
+            index = start + 1
+            continue
+        if any(
+            range_start <= start < range_end
+            for range_start, range_end, _ in code_ranges
+        ):
+            # HTML-looking text inside a code span is literal text.
+            index = start + 1
+            continue
+        if any(
+            range_start <= start < range_end
+            for range_start, range_end in link_ranges
+        ):
+            # HTML-looking text inside a link destination or title is not
+            # raw HTML.
+            index = start + 1
+            continue
+        end = html_tag_end(source, start)
+        if end is None:
+            index = start + 1
+            continue
+        tag = source[start:end]
+        name_match = re.match(r"<\s*/?\s*([A-Za-z][A-Za-z0-9-]*)", tag)
+        if not name_match:
+            index = end
+            continue
+        name = name_match.group(1).lower()
+        if tag.lstrip().startswith("</"):
+            for stack_index in range(len(stack) - 1, -1, -1):
+                if stack[stack_index]["tag"] != name:
+                    continue
+                closed = stack[stack_index:]
+                del stack[stack_index:]
+                # The innermost element ends at the closing tag, the outer
+                # elements end where the inner one ended.
+                end_position = start
+                for frame in reversed(closed):
+                    ranges.append((frame["start"], end_position))
+                    end_position = frame["start"]
+                break
+        else:
+            foreign = name in {"svg", "math"} or (
+                bool(stack) and stack[-1]["foreign"]
+            )
+            # The HTML parser ignores the self-closing slash on a non-void
+            # element, so the element stays open. An element in foreign
+            # content honors the slash.
+            self_closing = name in void_tags or foreign
+            if not self_closing:
+                stack.append(
+                    {"tag": name, "start": end, "foreign": foreign}
+                )
+        index = end
+    for frame in stack:
+        # An element that is never closed reaches the end of the source.
+        ranges.append((frame["start"], len(source)))
+    return sorted(ranges)
 
 
 def markdown_inline_links(source, masked=None):
@@ -1315,6 +2867,8 @@ def markdown_inline_links(source, masked=None):
                 "label_start": index + 1,
                 "label_end": closing_bracket,
                 "destination": link["destination"],
+                "angle_destination": link["angle_destination"],
+                "has_title": link["has_title"],
             }
         )
         # Skip the complete construct so text in another link's label,
@@ -1708,6 +3262,47 @@ def markdown_container_context(
     }
 
 
+def raw_block_has_markdown_container(container):
+    """Return whether a raw HTML block sits inside a Markdown container.
+
+    A top-level raw HTML block has no container prefixes. Its lines are raw
+    content, so a ">" is a literal character there and not a quote prefix.
+    """
+    if not container:
+        return False
+    if container.get("blockquote_depth"):
+        return True
+    if container.get("list_markers"):
+        return True
+    return bool(container.get("list_indent"))
+
+
+def markdown_raw_block_content(line, container):
+    """Return the raw content of a line inside a raw HTML block.
+
+    Only the prefixes that own the block are removed. A deeper container
+    prefix stays literal content, so the line is not blank.
+    """
+    parsed = parse_markdown_container(line)
+    depth = container.get("blockquote_depth", 0)
+    if parsed["blockquote_depth"] <= depth:
+        return parsed["content"]
+    expanded = line.expandtabs(4)
+    position = 0
+    for _ in range(depth):
+        blockquote = re.match(r"[ ]{0,3}>[ ]?", expanded[position:])
+        if not blockquote:
+            return parsed["content"]
+        position += blockquote.end()
+    content = expanded[position:]
+    indent = container.get("list_indent", 0)
+    if indent:
+        leading = len(content) - len(content.lstrip(" "))
+        if leading >= indent:
+            content = content[indent:]
+    return content
+
+
 def html_tag_end(source, start=0):
     if start >= len(source) or source[start] != "<":
         return None
@@ -2057,13 +3652,27 @@ def strip_markdown_code_and_comments(markdown):
                     previous_blank = True
                 continue
         if raw_block_until_blank:
-            raw_parsed = parse_markdown_container(line)
-            if markdown_container_exits(raw_parsed, raw_block_container):
+            if raw_block_has_markdown_container(raw_block_container):
+                raw_parsed = parse_markdown_container(line)
+                raw_exits = markdown_container_exits(raw_parsed, raw_block_container)
+                raw_content = markdown_raw_block_content(
+                    line, raw_block_container
+                )
+            else:
+                # A top-level raw HTML block has no Markdown container. Its
+                # lines are raw content: a ">" is a literal character there and
+                # not a quote prefix, so it does not make the line blank.
+                raw_exits = False
+                raw_content = line
+            if raw_exits:
                 # The raw HTML block ends with its opening Markdown container.
                 # The current line must be processed again outside the block.
                 raw_block_until_blank = False
                 raw_block_container = None
-            elif not line.strip():
+            elif not raw_content.strip():
+                # A raw HTML block ends at the first blank line. The blankness
+                # is checked after the Markdown container prefixes are removed,
+                # so a quote-only line counts as blank.
                 raw_block_until_blank = False
                 raw_block_container = None
                 previous_blank = True
@@ -2356,15 +3965,36 @@ def strip_balanced_markdown_emphasis(label):
 
 
 def commonmark_unescape(text):
+    # Browsers resolve numeric character references with the HTML5 rules.
+    # The number of digits is not limited: a decimal reference may use any
+    # number of digits and a hexadecimal reference any number of hex digits.
+    # A reference outside the Unicode range resolves to U+FFFD.
     entity = re.compile(
-        r"&(?:#[xX]([0-9A-Fa-f]{1,6})|#([0-9]{1,7})|"
+        r"&(?:#[xX]([0-9A-Fa-f]+)|#([0-9]+)|"
         r"([A-Za-z][A-Za-z0-9]+));"
     )
 
     def replace(match):
         if match.group(3) is not None:
             return html5.get(match.group(0)[1:], match.group(0))
-        return unescape(match.group(0))
+        decimal = match.group(2) is not None
+        digits = match.group(2) if decimal else match.group(1)
+        base = 10 if decimal else 16
+        if len(digits) <= 7:
+            # The reference is short enough for the integer conversion of
+            # `html.unescape`.
+            return unescape(match.group(0))
+        stripped = digits.lstrip("0")
+        if not stripped or len(stripped) > 7:
+            # The value is outside the Unicode range. The browser resolves
+            # the reference to the replacement character.
+            return "\ufffd"
+        # The leading zeros do not change the value. The shortened reference
+        # resolves to the same character and stays short enough for the
+        # integer conversion.
+        if decimal:
+            return unescape(f"&#{int(stripped, 10)};")
+        return unescape(f"&#x{int(stripped, 16):x};")
 
     return entity.sub(replace, text)
 
@@ -2389,6 +4019,7 @@ def has_markdown_contact_link(markdown, email):
         strip_markdown_code_and_comments(markdown)
     )
     hidden_ranges = markdown_hidden_html_ranges(source)
+    raw_html_ranges = markdown_inline_html_ranges(source)
     masked = mask_markdown_code_spans(
         source, markdown_code_span_ranges(source)
     )
@@ -2401,6 +4032,18 @@ def has_markdown_contact_link(markdown, email):
             range_start <= link["label_start"] < range_end
             for range_start, range_end in hidden_ranges
         ):
+            continue
+        if any(
+            range_start <= link["label_start"] < range_end
+            for range_start, range_end in raw_html_ranges
+        ):
+            # The link is part of a raw HTML element and not a top-level
+            # Markdown link.
+            continue
+        if link["angle_destination"] or link["has_title"]:
+            # The supported contract is limited to a plain literal inline
+            # link. An expanded destination or a link title can render a
+            # different label than the source suggests.
             continue
         label = source[link["label_start"] : link["label_end"]]
         if (
