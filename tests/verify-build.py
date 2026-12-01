@@ -3979,7 +3979,6 @@ def commonmark_unescape(text):
             return html5.get(match.group(0)[1:], match.group(0))
         decimal = match.group(2) is not None
         digits = match.group(2) if decimal else match.group(1)
-        base = 10 if decimal else 16
         if len(digits) <= 7:
             # The reference is short enough for the integer conversion of
             # `html.unescape`.
